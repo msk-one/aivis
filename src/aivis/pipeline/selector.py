@@ -37,9 +37,10 @@ def _build_shortlist_prompt(
     video_indexes: list[BaseVideoIndex],
     scenario_prompt: str,
     settings: AivisSettings,
+    target_candidates: int | None = None,
 ) -> str:
     """Build a compact multi-file summary prompt for Pass 2A candidate shortlisting."""
-    target_candidates = max(settings.max_clips * 2, 10)
+    target_candidates = target_candidates or max(settings.max_clips * 2, 10)
     lines: list[str] = [
         "You are an expert viral gaming video director selecting the strongest candidate clips.",
         "",
@@ -48,6 +49,8 @@ def _build_shortlist_prompt(
         "",
         "## Selection Rules",
         f"- Propose up to {target_candidates} high-potential candidate intervals across ALL videos below.",
+        "- Put the strongest first. Return an empty list if no moment fits the brief. "
+        "Do not fill unused slots with unrelated activity.",
         "- Select active gameplay and relevant player interactions with in-game tools. "
         "For building and tutorial briefs include selection menus, filters, placement controls "
         "and the visible result. Skip unrelated menus, loading screens and dead air.",
@@ -133,12 +136,47 @@ def shortlist_candidates(
     scenario_prompt: str,
     gateway: GeminiGatewayProtocol,
     settings: AivisSettings,
+    *,
+    per_source: bool = False,
+    limit: int | None = None,
 ) -> list[ShortlistedCandidate]:
     """Pass 2A: Ask Gemini 4 Carbon to propose scenario-matched candidates across all videos."""
-    if not video_indexes:
+    if not video_indexes or (limit is not None and limit <= 0):
         return []
 
-    prompt = _build_shortlist_prompt(video_indexes, scenario_prompt, settings)
+    if per_source:
+        # A long first recording can consume every proposal in a single large prompt.
+        # Reserve a look at each eligible source before allocating extra proposals.
+        counts = {
+            idx.asset.file_id: sum(b.is_active_gameplay or b.is_tool_interaction for b in idx.beats)
+            for idx in video_indexes
+        }
+        sources = [idx for idx in video_indexes if counts[idx.asset.file_id]]
+        if not sources:
+            return []
+        budget = limit or max(settings.max_clips * 2, 10)
+        # Keep the number of calls bounded even for folders with many tiny recordings.
+        groups: list[list[BaseVideoIndex]] = [[] for _ in range(min(budget, len(sources)))]
+        for i, idx in enumerate(sources):
+            groups[i % len(groups)].append(idx)
+        weights = [sum(counts[idx.asset.file_id] for idx in group) for group in groups]
+        slots = [1] * len(groups)
+        for _ in range(min(budget, sum(weights)) - len(groups)):
+            largest = max(range(len(groups)), key=lambda n: weights[n] / slots[n])
+            slots[largest] += 1
+
+        def propose(n: int) -> list[ShortlistedCandidate]:
+            return shortlist_candidates(
+                groups[n], scenario_prompt, gateway, settings, limit=slots[n]
+            )
+
+        workers = max(1, min(settings.max_concurrency, len(groups)))
+        if workers == 1:
+            return [item for n in range(len(groups)) for item in propose(n)]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return [item for batch in pool.map(propose, range(len(groups))) for item in batch]
+
+    prompt = _build_shortlist_prompt(video_indexes, scenario_prompt, settings, limit)
     response: CandidateShortlistResponse = gateway.generate_structured_text(
         model=settings.director_model,
         prompt=prompt,
@@ -171,7 +209,7 @@ def shortlist_candidates(
         else:
             valid_candidates.append(cand)
 
-    return valid_candidates
+    return valid_candidates[:limit]
 
 
 def refine_candidate_high_fps(
@@ -310,6 +348,9 @@ def select_and_score_clips(
     gateway: GeminiGatewayProtocol,
     settings: AivisSettings,
     progress_cb: Callable[[str], None] | None = None,
+    *,
+    per_source: bool = False,
+    shortlist_limit: int | None = None,
 ) -> list[SelectedClipPlan]:
     """Orchestrate Pass 2A shortlist -> Pass 2B high-FPS trim -> calibrated scoring -> rank & dedup."""
 
@@ -330,6 +371,8 @@ def select_and_score_clips(
         scenario_prompt=scenario_prompt,
         gateway=gateway,
         settings=settings,
+        per_source=per_source,
+        limit=shortlist_limit,
     )
     _notify(f"Shortlisted {len(candidates)} valid candidate interval(s).")
 

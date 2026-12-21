@@ -443,6 +443,7 @@ def _rank_sources(
         scenario_prompt=scenario_prompt,
         gateway=active_gateway,
         settings=settings,
+        per_source=settings.gemini_backend == "antigravity",
         progress_cb=lambda msg: out_console.print(f"[cyan]{msg}[/cyan]"),
     )
 

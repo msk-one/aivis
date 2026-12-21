@@ -508,6 +508,64 @@ def test_build_actions_survive_the_inactive_menu_filter() -> None:
     assert "Waiting in lobby menu" not in prompt
 
 
+def test_shortlist_reserves_space_for_short_recordings_and_ignores_idle_video() -> None:
+    long, short, menu, idle = [
+        _make_index(file_id=key)[0] for key in ("long", "short", "menu", "idle")
+    ]
+    for beat in long.beats:
+        beat.is_active_gameplay = True
+    for index in (idle, menu):
+        for beat in index.beats:
+            beat.is_active_gameplay = False
+    menu.beats[0].is_tool_interaction = True
+    # Each call returns too many proposals, including IDs from other recordings.
+    gateway = FakeGateway(
+        shortlist_response=CandidateShortlistResponse(
+            candidates=[
+                ShortlistedCandidate(
+                    file_id=key,
+                    approx_start_sec=start,
+                    approx_end_sec=start + 4,
+                    initial_rationale="Place a wall",
+                )
+                for key in ("long", "short", "menu", "idle")
+                for start in (1, 6, 11, 16)
+            ]
+        )
+    )
+    picks = shortlist_candidates(
+        [long, idle, short, menu],
+        "Show tools",
+        gateway,
+        AivisSettings(),
+        per_source=True,
+        limit=5,
+    )
+    assert [c.file_id for c in picks] == ["long", "long", "long", "short", "menu"]
+    prompts = [call["prompt"] for call in gateway.text_calls]
+    assert len(prompts) == 3
+    assert all(p.count("### Video") == 1 and "file_id=idle" not in p for p in prompts)
+    assert "up to 3 " in next(p for p in prompts if "file_id=long" in p)
+    assert all("up to 1 " in p for p in prompts if "file_id=long" not in p)
+
+
+def test_shortlist_bounds_calls_and_includes_every_source_when_budget_is_small() -> None:
+    indexes = [_make_index(file_id=f"vid{i}")[0] for i in range(5)]
+    gateway = FakeGateway()
+    picks = shortlist_candidates(
+        indexes,
+        "Show tools",
+        gateway,
+        AivisSettings(max_concurrency=1),
+        per_source=True,
+        limit=2,
+    )
+    assert not picks
+    assert len(gateway.text_calls) == 2
+    prompts = "".join(call["prompt"] for call in gateway.text_calls)
+    assert all(prompts.count(f"file_id=vid{i} ") == 1 for i in range(5))
+
+
 def test_shortlist_candidates_empty_indexes_returns_empty() -> None:
     settings = AivisSettings()
     gateway = FakeGateway()
@@ -1257,6 +1315,9 @@ def test_no_ranking_for_failed_missing_or_partial_verification(tmp_path, monkeyp
             is False
         )
     assert not verified_index(idx.model_copy(update={"beats": idx.beats[:-1]}))
+    for patch in ({"summary": " "}, {"start_sec": 0.5}, {"end_sec": 20.0}):
+        beats = [idx.beats[0].model_copy(update=patch), *idx.beats[1:]]
+        assert not verified_index(idx.model_copy(update={"beats": beats}))
 
 
 def test_review_only_writes_observations_and_ranks_without_cutting(tmp_path, monkeypatch):
@@ -1272,7 +1333,12 @@ def test_review_only_writes_observations_and_ranks_without_cutting(tmp_path, mon
     monkeypatch.setattr(
         orchestrator, "export_run_bundle", lambda **kw: pytest.fail("No export in review mode")
     )
-    monkeypatch.setattr(orchestrator, "select_and_score_clips", lambda **kw: [])
+
+    def select(**kw):
+        assert kw["per_source"]
+        return []
+
+    monkeypatch.setattr(orchestrator, "select_and_score_clips", select)
     out = tmp_path / "review"
     ranked = orchestrator.review_sources(cfg, "Show tools", out, gateway=FakeGateway())
     assert json.loads(ranked.read_text())["scoring_model"] == "gemini-4-neon"

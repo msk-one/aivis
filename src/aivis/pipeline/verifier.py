@@ -65,6 +65,20 @@ def _audited_duration(audits: list[WindowAuditRecord], duration: float, start: f
     return duration > start and cursor > start and cursor >= duration - _TIME_EPSILON
 
 
+def _complete_timeline(beats: list[MicroBeat], duration: float) -> bool:
+    """Validate persisted descriptions in playback order, including both ends."""
+    cursor = 0.0
+    for beat in beats:
+        if (
+            not beat.summary.strip()
+            or not 0 <= beat.start_sec < beat.end_sec
+            or abs(beat.start_sec - cursor) > _TIME_EPSILON
+        ):
+            return False
+        cursor = beat.end_sec
+    return bool(beats) and abs(cursor - duration) <= _TIME_EPSILON
+
+
 def verified_index(index: BaseVideoIndex) -> bool:
     cert = index.certificate
     duration = index.probe.duration_sec
@@ -74,8 +88,7 @@ def verified_index(index: BaseVideoIndex) -> bool:
         and abs(cert.duration_sec - duration) <= _TIME_EPSILON
         and (1 - cert.covered_ratio) * duration <= _TIME_EPSILON
         and cert.max_internal_gap_sec <= _TIME_EPSILON
-        and bool(index.beats)
-        and _compute_timeline_max_gap(index.beats, duration) <= _TIME_EPSILON
+        and _complete_timeline(index.beats, duration)
         and _audited_duration(cert.window_audits, duration)
     )
 
@@ -120,6 +133,8 @@ def audit_window_coverage(
 
     # Check individual beat validity & monotonic input order
     for idx, beat in enumerate(beats):
+        if not beat.summary.strip():
+            issues.append(f"Beat {idx} has no description.")
         if beat.start_sec >= beat.end_sec:
             issues.append(
                 f"Beat {idx} has invalid bounds: start_sec={beat.start_sec:.2f}s >= "
@@ -694,6 +709,7 @@ def watch_and_verify_video(
     verified_complete = (
         bool(final_audits)
         and all(a.overall_passed for a in final_audits)
+        and _complete_timeline(stitched_beats, duration_sec)
         and max_internal_gap_sec <= _TIME_EPSILON
         and duration_sec - covered_sec <= _TIME_EPSILON
         and _audited_duration(final_audits, duration_sec)
@@ -918,7 +934,8 @@ def repair_incomplete_video_index(
         updated_mean_prob = existing_cert.mean_canary_match_prob
 
     verified_complete = (
-        max_internal_gap_sec <= _TIME_EPSILON
+        _complete_timeline(stitched_beats, duration_sec)
+        and max_internal_gap_sec <= _TIME_EPSILON
         and duration_sec - covered_sec <= _TIME_EPSILON
         and _audited_duration(combined_audits, duration_sec)
         and len(repaired_responses) == len(repair_windows)

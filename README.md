@@ -29,7 +29,7 @@ This installs [`skills/aivis/SKILL.md`](skills/aivis/SKILL.md), teaching your ag
 - **Cold start from Google Drive:**
   > "Run `aivis doctor --ping-gemini`, then index and cut the top 20 viral clutch highlights from `https://drive.google.com/drive/folders/YOUR_FOLDER_ID` with 0.5s transition handles and a minimum calibrated score of 60."
 - **Multi-creator highlight montage:**
-  > "Recursively index every creator subfolder inside `https://drive.google.com/drive/folders/YOUR_FOLDER_ID`, confirm 100% canary-frame verification in `watch_audit.json`, and extract the funniest squad fails and comebacks for a 60-second vertical montage."
+  > "Recursively index every creator subfolder inside `https://drive.google.com/drive/folders/YOUR_FOLDER_ID`, confirm that passing windows cover every recording in `watch_audit.json`, and extract the funniest squad fails and comebacks for a 60-second vertical montage."
 - **Re-cut cached library for a new narrative:**
   > "Using our cached Layer 1 index for `YOUR_FOLDER_ID` (do not re-watch), run a new scenario focused strictly on cinematic boss-fight reveals and environmental showcases, exporting up to 15 clips with 0.75s handles."
 - **Local OBS replay folder:**
@@ -94,9 +94,10 @@ For Google Drive, replace `--local-dir ./footage` with `--drive-folder <URL>`. C
 
 ## Features
 
-- **Provably Non-Cheating Full-Watch Verification** — Splits every video into static overlapping windows (`240s` with `15s` overlap) and audits each pass through two independent gates: **Gate A** checks contiguous coverage (rejecting timeline gaps `> 5s`, oversized beats, and boilerplate anchors) and **Gate B** extracts 3 blind full-resolution FFmpeg canary frames per window (including middle and quiet late segments) graded by `gemini-decision-1`. Any failed window automatically splits and escalates (`gemini-4-hydrogen` → `gemini-4-neon` → `gemini-4-carbon`).
+- **Coverage.** AIVIS checks the timeline from the first second to the last. It allows one millisecond for rounding. The default windows last four minutes and overlap by 15 seconds. For each window, FFmpeg extracts up to three frames from the analysis copy. A separate model request checks whether the descriptions match those frames. If a check fails, AIVIS can retry shorter sections with Gemini 4 Neon or Carbon.
+- **Selection.** On Antigravity, AIVIS asks for candidates from each recording with gameplay or tool use. If there are more eligible recordings than candidate slots, it reviews them in groups. Recordings with more gameplay or tool interactions get priority for extra slots. A recording can finish without a match.
 - **Timing.** Gemini 4 Carbon checks each candidate at 6 fps with up to six seconds of context on each side. It keeps relevant tool use and skips idle menus and loading screens.
-- **Calibrated 5-Axis Rubric Scoring** — Uses zero-output-token calibrated probability scoring via `gemini-decision-1` across five weighted axes: `scenario_relevance` (35%), `virality_potential` (25%), `hook_strength_first_2s` (20%), `visual_clarity` (10%), and `audio_reaction_energy` (10%).
+- **Ranking.** The API uses `gemini-decision-1` for frame checks and scoring. Antigravity uses Gemini 4 Neon. Both rank moments across the folder by relevance to your brief (35%), estimated viral potential (25%), the first two seconds (20%), visual clarity (10%) and audio reaction (10%).
 - **NVENC Hardware Master Cutting & Multi-Track Stems** — Lightweight `720p30` analysis proxies cut Gemini upload size by ~75% while final clips are frame-accurately cut from the untouched `4K60`/`1440p60`/`1080p60` masters at CQ/CRF `18` (`h264_nvenc` with `libx264` fallback), complete with configurable pre/post transition handles, `9:16` focal crop coordinates, and standalone `.m4a` stems for multi-track OBS recordings.
 - **Two-Layer Hybrid Caching** — Raw downloads, `720p30` proxies, 47-hour Gemini Files API leases, and verified Layer 1 `BaseVideoIndex` artifacts live in `.aivis_cache/`. Index a multi-hour VOD library once, then test unlimited creative scenario prompts in minutes.
 - **Agent-Native Dual Handoff** — Exports a flat ranked `manifest.json`, a token-efficient `index.md` catalog, and a cryptographic-style `watch_audit.json` certificate, intentionally leaving creative beat sequencing, pacing, and transitions to downstream composition agents.
@@ -110,14 +111,15 @@ flowchart LR
     SRC["Source Footage (Google Drive / Local)"] --> CACHE["Prefetch & 720p30 Proxy Cache"]
     CACHE --> WATCH["Layer 1 Watch (gemini-4-hydrogen)"]
     WATCH --> GATEA["Gate A: Coverage & Entropy Audit"]
-    GATEA --> GATEB["Gate B: Blind Canary Frames (gemini-decision-1)"]
+    GATEA --> GATEB["Frame checks with Decision 1 or Gemini 4 Neon"]
     GATEB -->|"Fail: Split & Escalate"| ESC["Escalation (gemini-4-neon / gemini-4-carbon)"]
     ESC --> GATEA
     GATEB -->|"100% Verified"| IDX["Cached BaseVideoIndex (.aivis_cache)"]
     IDX --> SHORT["Pass 2A: Scenario Shortlist (gemini-4-carbon)"]
     SHORT --> TRIM["Pass 2B: 6-FPS Precision Trim (gemini-4-carbon)"]
-    TRIM --> SCORE["Pass 2C: 5-Axis Rubric Scoring (gemini-decision-1)"]
-    SCORE --> CUT["Master Cut & Stems (FFmpeg NVENC / x264)"]
+    TRIM --> SCORE["Scoring with Decision 1 or Gemini 4 Neon"]
+    SCORE -->|review| REVIEW["Ranked times and scores (ranked.json)"]
+    SCORE -->|run| CUT["Master Cut & Stems (FFmpeg NVENC / x264)"]
     CUT --> BUNDLE["Handoff Bundle (manifest.json, index.md, watch_audit.json)"]
 ```
 
@@ -127,7 +129,7 @@ flowchart LR
 | --- | --- |
 | `aivis.drive` | Recursive Google Drive discovery via `gdrive` CLI, local directory scanning, and content-addressed caching (`CacheManager`). |
 | `aivis.media` | `FFprobe` inspection, `720p30` multi-track `amix` proxy generation, blind canary JPEG extraction, and NVENC/x264 master clip & stem cutting. |
-| `aivis.gemini` | Gemini 4 Interactions API (`v1`) and Decisions API (`v1beta`) gateway with Files API lease reuse and exponential backoff retries. |
+| `aivis.gemini` | Sends media to Gemini through Antigravity CLI or the Google APIs. The API client reuses uploaded files and retries temporary failures. |
 | `aivis.pipeline.watcher` | Static overlapping window planner, anti-cheat micro-beat prompting (`VisualProofAnchor`s), and seam stitching across windows. |
 | `aivis.pipeline.verifier` | Gate A deterministic coverage/entropy checks, Gate B blind canary-frame audits, and self-healing `hydrogen → neon → carbon` escalation. |
 | `aivis.pipeline.selector` | Pass 2A folder-wide scenario shortlisting, Pass 2B `6.0 FPS` high-resolution trimming, deduplication, and Pass 2C calibrated 5-axis scoring. |
@@ -150,7 +152,7 @@ runs/run_20261215_180000_a1b2c3/
 │       └── clip_001_track1_mic.m4a
 ├── manifest.json                           # Full machine-readable ClipCatalogManifest
 ├── index.md                                # Token-efficient Markdown catalog for LLM agents
-└── watch_audit.json                        # Per-video 100% watch & canary verification proof
+└── watch_audit.json                        # Coverage and sampled frame checks for each recording
 ```
 
 ### Example `CatalogClip` Record (`manifest.json`)
