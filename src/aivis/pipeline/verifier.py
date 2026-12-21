@@ -627,14 +627,32 @@ def watch_and_verify_video(
     deep_scan_scenario: str | None = None,
     frame_extractor: Callable[[Path, float, float | None], bytes] | None = None,
     progress_cb: Callable[[str], None] | None = None,
+    *,
+    window_plan: list[tuple[float, float]] | None = None,
 ) -> BaseVideoIndex:
     """Run exhaustive Pass 1 video watch with Gate A + Gate B anti-cheat and self-healing escalation."""
     duration_sec = media_entry.probe.duration_sec
-    windows = compute_watch_windows(
-        duration_sec=duration_sec,
-        window_sec=settings.window_sec,
-        overlap_sec=settings.window_overlap_sec,
-    )
+    if window_plan is None:
+        windows = compute_watch_windows(
+            duration_sec=duration_sec,
+            window_sec=settings.window_sec,
+            overlap_sec=settings.window_overlap_sec,
+        )
+    else:
+        # A caller can subdivide only the fast or timed-out portions of a recording.
+        # Require a full plan up front and verify the resulting evidence again below.
+        windows = sorted(window_plan)
+        cursor = 0.0
+        for start, end in windows:
+            if (
+                not 0 <= start < end <= duration_sec + _TIME_EPSILON
+                or start > cursor + _TIME_EPSILON
+                or end <= cursor
+            ):
+                raise ValueError("Invalid watch plan. Supply contiguous source intervals.")
+            cursor = end
+        if not windows or cursor < duration_sec - _TIME_EPSILON:
+            raise ValueError("Watch plan must cover the entire recording.")
 
     window_results = _watch_windows(
         windows,

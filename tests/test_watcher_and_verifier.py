@@ -1223,3 +1223,18 @@ def test_subscription_resumes_only_verified_windows_after_interruption(tmp_path:
     assert not list((tmp_path / "windows").glob("*.json"))
     assert not verified_index(run())
     assert calls == [0, 30, 30, 0, 30, 0, 30]
+
+    gateway.verify_canary_frame.return_value = (0.95, 0.9)
+    for bad_plan in [[], [(0, 30)], [(0, 20), (22, 60)], [(0, 61)]]:
+        with pytest.raises(ValueError, match="plan"):
+            watch_and_verify_video(
+                _make_media_entry(60.0), _make_lease(), gateway, settings, window_plan=bad_plan
+            )
+    assert len(calls) == 7
+    result = watch_and_verify_video(
+        _make_media_entry(60.0), _make_lease(), gateway, settings,
+        frame_extractor=lambda *_: b"frame",
+        window_plan=[(0, 30), (30, 45), (45, 60)],
+    )
+    assert verified_index(result)
+    assert calls[-3:] == [0, 30, 45]
