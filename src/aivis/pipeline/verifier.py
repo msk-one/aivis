@@ -40,9 +40,11 @@ _WINDOW_RESULT = TypeAdapter(_WindowResult)
 _TIME_EPSILON = 0.001  # Media window boundaries are stored to the nearest millisecond.
 
 
-def _audited_duration(audits: list[WindowAuditRecord], duration: float, start: float = 0.0) -> bool:
-    """Passing replacement windows must cover any earlier failed attempts."""
-    cursor = start
+def _audited_spans(
+    audits: list[WindowAuditRecord], duration: float, start: float = 0.0
+) -> list[tuple[float, float]]:
+    """Merge overlapping passing windows, including replacements for failed attempts."""
+    spans: list[tuple[float, float]] = []
     for audit in sorted(audits, key=lambda a: a.window_start_sec):
         if not (audit.overall_passed and audit.gate_a_passed and audit.gate_b_passed):
             continue
@@ -58,11 +60,24 @@ def _audited_duration(audits: list[WindowAuditRecord], duration: float, start: f
             )
             or sum(not c.passed for c in samples) > (1 if len(samples) > 2 else 0)
         ):
-            return False
-        if audit.window_start_sec > cursor + _TIME_EPSILON:
-            return False
-        cursor = max(cursor, audit.window_end_sec)
-    return duration > start and cursor > start and cursor >= duration - _TIME_EPSILON
+            # A malformed passing record would invalidate the combined certificate.
+            return []
+        if spans and audit.window_start_sec <= spans[-1][1] + _TIME_EPSILON:
+            left, right = spans[-1]
+            spans[-1] = (left, max(right, audit.window_end_sec))
+        else:
+            spans.append((audit.window_start_sec, audit.window_end_sec))
+    return spans
+
+
+def _audited_duration(audits: list[WindowAuditRecord], duration: float, start: float = 0.0) -> bool:
+    spans = _audited_spans(audits, duration, start)
+    return (
+        duration > start
+        and len(spans) == 1
+        and spans[0][0] <= start + _TIME_EPSILON
+        and spans[0][1] >= duration - _TIME_EPSILON
+    )
 
 
 def _complete_timeline(beats: list[MicroBeat], duration: float) -> bool:
@@ -787,17 +802,28 @@ def repair_incomplete_video_index(
     frame_extractor: Callable[[Path, float, float | None], bytes] | None = None,
     progress_cb: Callable[[str], None] | None = None,
 ) -> BaseVideoIndex:
-    """Surgically repair only uncovered gaps in a cached incomplete BaseVideoIndex."""
+    """Rewatch gaps in either the cached descriptions or their supporting audits."""
     duration_sec = media_entry.probe.duration_sec
     existing_cert = existing_index.certificate
+    spans = _audited_spans(existing_cert.window_audits, duration_sec)
+    # Unverified beats can hide gaps during planning and displace fresh observations
+    # when stitching. Keep only beats fully covered by passing audits.
+    cached_beats = [
+        beat
+        for beat in existing_index.beats
+        if any(
+            left - _TIME_EPSILON <= beat.start_sec < beat.end_sec <= right + _TIME_EPSILON
+            for left, right in spans
+        )
+    ]
     gaps = find_uncovered_gaps(
-        existing_index.beats,
+        cached_beats,
         duration_sec=duration_sec,
         min_gap_sec=_TIME_EPSILON,
     )
 
     # A high historical mean cannot overrule failed or missing frame checks.
-    if not gaps or not existing_cert.window_audits:
+    if not gaps or not cached_beats:
         return watch_and_verify_video(
             media_entry=media_entry,
             lease=lease,
@@ -821,7 +847,7 @@ def repair_incomplete_video_index(
         else media_entry.raw_local_path
     )
 
-    # Build padded sub-windows covering ONLY uncovered gaps (split to <= settings.window_sec)
+    # Pad the gaps for context and split them to fit the configured window size.
     repair_windows: list[tuple[float, float]] = []
     for gap_start, gap_end in gaps:
         padded_start = max(0.0, round(gap_start - 2.0, 3))
@@ -910,7 +936,7 @@ def repair_incomplete_video_index(
             repaired_window_beats.append(chosen_resp.beats)
 
     stitched_beats = stitch_window_beats(
-        [existing_index.beats, *repaired_window_beats],
+        [cached_beats, *repaired_window_beats],
         duration_sec=duration_sec,
     )
     covered_sec = sum(b.end_sec - b.start_sec for b in stitched_beats)

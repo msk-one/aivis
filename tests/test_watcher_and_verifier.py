@@ -835,6 +835,58 @@ def test_repair_rechecks_unproven_coverage_and_fills_only_missing_gap() -> None:
     assert repaired.certificate.covered_ratio == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize(
+    ("duration", "failed_start", "expected_repair"),
+    [(120, 0, (0, 120)), (240, 0, (0, 122)), (360, 120, (118, 242))],
+)
+def test_repair_rewatches_failed_window_beyond_missing_beats(
+    duration: int, failed_start: int, expected_repair: tuple[int, int]
+) -> None:
+    from aivis.pipeline.verifier import repair_incomplete_video_index, verified_index
+
+    media = _make_media_entry(duration)
+    lease = _make_lease()
+    settings = AivisSettings(gemini_backend="api", max_escalation_attempts=0, max_concurrency=1)
+    gateway = MagicMock(spec=GeminiGatewayProtocol)
+    plan = [(start, start + 120) for start in range(0, duration, 120)]
+    calls: list[tuple[float, float]] = []
+
+    def watch(**kwargs: Any) -> WindowWatchResponse:
+        start, end = kwargs["start_sec"], kwargs["end_sec"]
+        calls.append((start, end))
+        beats = _make_contiguous_beats(start, end, step=10.0)
+        if len(calls) <= len(plan) and start == failed_start:
+            # Only ten seconds are missing, but the entire window failed its audit.
+            beats = [b for b in beats if b.start_sec != start + 60.0]
+            beats[0].summary = "Unverified observation"
+        return WindowWatchResponse(
+            detected_game_title="Test", window_summary="Test segment", beats=beats
+        )
+
+    gateway.analyze_video_window.side_effect = watch
+    gateway.verify_canary_frame.return_value = (0.95, 0.9)
+    cached = watch_and_verify_video(
+        media, lease, gateway, settings, frame_extractor=lambda *_: b"frame", window_plan=plan
+    )
+    assert not verified_index(cached)
+    assert [a.window_start_sec for a in cached.certificate.window_audits if not a.gate_a_passed] == [
+        failed_start
+    ]
+
+    repaired = repair_incomplete_video_index(
+        cached, media, lease, gateway, settings, frame_extractor=lambda *_: b"frame"
+    )
+    assert verified_index(repaired)
+    assert calls[len(plan) :] == [expected_repair]
+    assert all(b.summary != "Unverified observation" for b in repaired.beats)
+
+    gateway.verify_canary_frame.return_value = (0.1, 0.9)
+    rejected = repair_incomplete_video_index(
+        cached, media, lease, gateway, settings, frame_extractor=lambda *_: b"frame"
+    )
+    assert not verified_index(rejected)
+
+
 # ---------------------------------------------------------------------------
 # 6. GeminiGateway exact v1 Interactions & v1beta Decisions payload tests
 # ---------------------------------------------------------------------------
