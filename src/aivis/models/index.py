@@ -37,6 +37,10 @@ class MicroBeat(BaseModel):
     is_active_gameplay: bool = Field(
         description="False for pause menus, loading screens, idle lobbies, or black frames."
     )
+    is_tool_interaction: bool = Field(
+        default=False,
+        description="A visible in-game editing or building action, including tool and piece selection.",
+    )
     summary: str = Field(description="Concise factual description of what happens in this beat.")
     event_tags: list[str] = Field(
         default_factory=list,

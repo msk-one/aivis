@@ -20,6 +20,7 @@ from aivis.models.catalog import (
 from aivis.models.index import BaseVideoIndex
 from aivis.models.media import VideoProbeMeta
 from aivis.pipeline.selector import SelectedClipPlan
+from aivis.pipeline.verifier import require_verified_indexes
 
 
 def slugify(text: str, max_len: int = 36) -> str:
@@ -398,6 +399,10 @@ def export_run_bundle(
     cutter_fn: Callable[..., Any] | None = None,
 ) -> ClipCatalogManifest:
     """Cut ranked master clips and emit manifest.json, watch_audit.json, and index.md."""
+    require_verified_indexes(video_indexes)
+    by_id = {idx.asset.file_id: idx for idx in video_indexes}
+    if any(by_id.get(plan.media_entry.asset.file_id) != plan.source_index for plan in ranked_plans):
+        raise ValueError("Every export must match a verified recording.")
     run_dir = Path(run_dir)
     clips_dir = run_dir / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)

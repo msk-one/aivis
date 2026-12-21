@@ -29,7 +29,7 @@ This installs [`skills/aivis/SKILL.md`](skills/aivis/SKILL.md), teaching your ag
 - **Cold start from Google Drive:**
   > "Run `aivis doctor --ping-gemini`, then index and cut the top 20 viral clutch highlights from `https://drive.google.com/drive/folders/YOUR_FOLDER_ID` with 0.5s transition handles and a minimum calibrated score of 60."
 - **Multi-creator highlight montage:**
-  > "Recursively index every creator subfolder inside `https://drive.google.com/drive/folders/YOUR_FOLDER_ID`, confirm 100% canary-frame verification in `watch_audit.json`, and extract the funniest squad fails and comebacks for a 60-second vertical montage."
+  > "Recursively index every creator subfolder inside `https://drive.google.com/drive/folders/YOUR_FOLDER_ID`, confirm that passing windows cover every recording in `watch_audit.json`, and extract the funniest squad fails and comebacks for a 60-second vertical montage."
 - **Re-cut cached library for a new narrative:**
   > "Using our cached Layer 1 index for `YOUR_FOLDER_ID` (do not re-watch), run a new scenario focused strictly on cinematic boss-fight reveals and environmental showcases, exporting up to 15 clips with 0.75s handles."
 - **Local OBS replay folder:**
@@ -41,8 +41,8 @@ This installs [`skills/aivis/SKILL.md`](skills/aivis/SKILL.md), teaching your ag
 
 - **Python `>=3.12`** and [`uv`](https://docs.astral.sh/uv/)
 - **FFmpeg & FFprobe** on `PATH` (NVIDIA GPU with `h264_nvenc` recommended; falls back automatically to `libx264` CPU encoding)
-- **`GEMINI_API_KEY`** (or `GOOGLE_API_KEY`) with access to Gemini 4 and `gemini-decision-1`
-- **`gdrive` CLI** *(optional)* — required only for Google Drive folder sync and `--upload-drive`
+- For the API, use `GEMINI_API_KEY` or `GOOGLE_API_KEY` with access to Gemini 4 and `gemini-decision-1`. For a subscription, sign in to [Antigravity CLI](https://antigravity.google/docs/cli/acp/), check `agy models` and set `AIVIS_GEMINI_BACKEND=antigravity`. Both options send media to Google.
+- For remote Google Drive access and uploads, sign in with the `gdrive` CLI. On macOS, you can read a synced folder through Drive for desktop instead.
 
 #### Terminal Workflow
 
@@ -56,7 +56,7 @@ This installs [`skills/aivis/SKILL.md`](skills/aivis/SKILL.md), teaching your ag
 2. **Configure environment variables:**
    ```bash
    cp .env.example .env
-   # Add your GEMINI_API_KEY inside .env
+   # Set your Gemini backend in .env
    ```
 
 3. **Verify environment, GPU NVENC, and Gemini connectivity:**
@@ -71,7 +71,8 @@ This installs [`skills/aivis/SKILL.md`](skills/aivis/SKILL.md), teaching your ag
      --handles 0.5 --max-clips 25 --min-score 60
    ```
 
-   To run offline against local recordings instead of Google Drive:
+   This example reads local recordings and sends them to Gemini.
+
    ```bash
    uv run aivis run --local-dir ./recordings \
      --scenario "Best boss fights and comedic squad moments" \
@@ -80,11 +81,23 @@ This installs [`skills/aivis/SKILL.md`](skills/aivis/SKILL.md), teaching your ag
 
 ---
 
+## Review before cutting
+
+```bash
+uv run aivis review --local-dir ./footage --deep-scan --out ./runs/review \
+  --scenario "Show how the player selects a wall, rotates it and places it."
+```
+
+For Google Drive, replace `--local-dir ./footage` with `--drive-folder <URL>`. Choose an empty output folder. Each file in `indexes/` describes one recording from start to finish, with timestamps in source seconds. The watcher flags tool interactions so a useful selection menu can qualify even when the game is paused.
+
+`watch_audit.json` records the time ranges and frame checks. The observations cover the full timeline, and the verifier checks a sample of frames against those observations. If a recording fails, AIVIS saves the audit and stops before ranking. On success, `ranked.json` lists proposed in, peak and out times with five scores. No clips are cut.
+
 ## Features
 
-- **Provably Non-Cheating Full-Watch Verification** — Splits every video into static overlapping windows (`240s` with `15s` overlap) and audits each pass through two independent gates: **Gate A** checks contiguous coverage (rejecting timeline gaps `> 5s`, oversized beats, and boilerplate anchors) and **Gate B** extracts 3 blind full-resolution FFmpeg canary frames per window (including middle and quiet late segments) graded by `gemini-decision-1`. Any failed window automatically splits and escalates (`gemini-4-hydrogen` → `gemini-4-neon` → `gemini-4-carbon`).
-- **6-FPS High-Resolution Precision Trimming** — Once candidates are shortlisted across the entire folder, `gemini-4-carbon` inspects a padded high-resolution window (`±6s` at `6.0 FPS`) to lock sub-second `action_start_sec`, `peak_sec`, and `action_end_sec`, automatically rejecting pause/inventory menus, dead air, and micro-glitches.
-- **Calibrated 5-Axis Rubric Scoring** — Uses zero-output-token calibrated probability scoring via `gemini-decision-1` across five weighted axes: `scenario_relevance` (35%), `virality_potential` (25%), `hook_strength_first_2s` (20%), `visual_clarity` (10%), and `audio_reaction_energy` (10%).
+- **Coverage.** AIVIS checks the timeline from the first second to the last. It allows one millisecond for rounding. The default windows last four minutes and overlap by 15 seconds. For each window, FFmpeg extracts up to three frames from the analysis copy. A separate model request checks whether the descriptions match those frames. If a check fails, AIVIS can retry shorter sections with Gemini 4 Neon or Carbon.
+- **Selection.** On Antigravity, AIVIS asks for candidates from each recording with gameplay or tool use. If there are more eligible recordings than candidate slots, it reviews them in groups. Recordings with more gameplay or tool interactions get priority for extra slots. A recording can finish without a match.
+- **Timing.** Gemini 4 Carbon checks each candidate at 6 fps with up to six seconds of context on each side. It keeps relevant tool use and skips idle menus and loading screens.
+- **Ranking.** The API uses `gemini-decision-1` for frame checks and scoring. Antigravity uses Gemini 4 Neon. Both rank moments across the folder by relevance to your brief (35%), estimated viral potential (25%), the first two seconds (20%), visual clarity (10%) and audio reaction (10%).
 - **NVENC Hardware Master Cutting & Multi-Track Stems** — Lightweight `720p30` analysis proxies cut Gemini upload size by ~75% while final clips are frame-accurately cut from the untouched `4K60`/`1440p60`/`1080p60` masters at CQ/CRF `18` (`h264_nvenc` with `libx264` fallback), complete with configurable pre/post transition handles, `9:16` focal crop coordinates, and standalone `.m4a` stems for multi-track OBS recordings.
 - **Two-Layer Hybrid Caching** — Raw downloads, `720p30` proxies, 47-hour Gemini Files API leases, and verified Layer 1 `BaseVideoIndex` artifacts live in `.aivis_cache/`. Index a multi-hour VOD library once, then test unlimited creative scenario prompts in minutes.
 - **Agent-Native Dual Handoff** — Exports a flat ranked `manifest.json`, a token-efficient `index.md` catalog, and a cryptographic-style `watch_audit.json` certificate, intentionally leaving creative beat sequencing, pacing, and transitions to downstream composition agents.
@@ -98,14 +111,15 @@ flowchart LR
     SRC["Source Footage (Google Drive / Local)"] --> CACHE["Prefetch & 720p30 Proxy Cache"]
     CACHE --> WATCH["Layer 1 Watch (gemini-4-hydrogen)"]
     WATCH --> GATEA["Gate A: Coverage & Entropy Audit"]
-    GATEA --> GATEB["Gate B: Blind Canary Frames (gemini-decision-1)"]
+    GATEA --> GATEB["Frame checks with Decision 1 or Gemini 4 Neon"]
     GATEB -->|"Fail: Split & Escalate"| ESC["Escalation (gemini-4-neon / gemini-4-carbon)"]
     ESC --> GATEA
     GATEB -->|"100% Verified"| IDX["Cached BaseVideoIndex (.aivis_cache)"]
     IDX --> SHORT["Pass 2A: Scenario Shortlist (gemini-4-carbon)"]
     SHORT --> TRIM["Pass 2B: 6-FPS Precision Trim (gemini-4-carbon)"]
-    TRIM --> SCORE["Pass 2C: 5-Axis Rubric Scoring (gemini-decision-1)"]
-    SCORE --> CUT["Master Cut & Stems (FFmpeg NVENC / x264)"]
+    TRIM --> SCORE["Scoring with Decision 1 or Gemini 4 Neon"]
+    SCORE -->|review| REVIEW["Ranked times and scores (ranked.json)"]
+    SCORE -->|run| CUT["Master Cut & Stems (FFmpeg NVENC / x264)"]
     CUT --> BUNDLE["Handoff Bundle (manifest.json, index.md, watch_audit.json)"]
 ```
 
@@ -115,7 +129,7 @@ flowchart LR
 | --- | --- |
 | `aivis.drive` | Recursive Google Drive discovery via `gdrive` CLI, local directory scanning, and content-addressed caching (`CacheManager`). |
 | `aivis.media` | `FFprobe` inspection, `720p30` multi-track `amix` proxy generation, blind canary JPEG extraction, and NVENC/x264 master clip & stem cutting. |
-| `aivis.gemini` | Gemini 4 Interactions API (`v1`) and Decisions API (`v1beta`) gateway with Files API lease reuse and exponential backoff retries. |
+| `aivis.gemini` | Sends media to Gemini through Antigravity CLI or the Google APIs. The API client reuses uploaded files and retries temporary failures. |
 | `aivis.pipeline.watcher` | Static overlapping window planner, anti-cheat micro-beat prompting (`VisualProofAnchor`s), and seam stitching across windows. |
 | `aivis.pipeline.verifier` | Gate A deterministic coverage/entropy checks, Gate B blind canary-frame audits, and self-healing `hydrogen → neon → carbon` escalation. |
 | `aivis.pipeline.selector` | Pass 2A folder-wide scenario shortlisting, Pass 2B `6.0 FPS` high-resolution trimming, deduplication, and Pass 2C calibrated 5-axis scoring. |
@@ -138,7 +152,7 @@ runs/run_20261215_180000_a1b2c3/
 │       └── clip_001_track1_mic.m4a
 ├── manifest.json                           # Full machine-readable ClipCatalogManifest
 ├── index.md                                # Token-efficient Markdown catalog for LLM agents
-└── watch_audit.json                        # Per-video 100% watch & canary verification proof
+└── watch_audit.json                        # Coverage and sampled frame checks for each recording
 ```
 
 ### Example `CatalogClip` Record (`manifest.json`)
@@ -221,7 +235,8 @@ runs/run_20261215_180000_a1b2c3/
 
 | Command | Key Flags | Description |
 | --- | --- | --- |
-| `aivis doctor` | `--ping-gemini` | Verifies Python `>=3.12`, FFmpeg/FFprobe, NVENC GPU support, `gdrive` CLI auth, `GEMINI_API_KEY`, and optional live Gemini API ping. |
+| `aivis doctor` | `--ping-gemini` | Check local dependencies and optionally send a test request through the selected Gemini backend. |
+| `aivis review` | `--local-dir` or `--drive-folder`, `--scenario`, `--out`, `--deep-scan`, `--max-clips`, `--min-score` | Describe every recording and rank moments without exporting clips. |
 | `aivis prefetch` | `[DRIVE_FOLDER]`, `-d / --drive-folder`, `--recursive / --no-recursive` | Downloads raw Google Drive videos into `.aivis_cache/` and pre-builds `720p30` analysis proxies. |
 | `aivis index` | `[DRIVE_FOLDER]`, `-d / --drive-folder`, `-l / --local-dir`, `--recursive / --no-recursive`, `--deep-scan-scenario`, `--force-rewatch` | Runs Layer 1 discovery, proxying, full-watch indexing, and two-gate anti-cheat verification without cutting clips. |
 | `aivis run` | `[DRIVE_FOLDER]`, `-s / --scenario`, `-d / --drive-folder`, `-l / --local-dir`, `-o / --out`, `--handles` (`0.5`), `--max-clips` (`30`), `--min-score` (`55.0`), `--recursive / --no-recursive`, `--deep-scan`, `--force-rewatch`, `--upload-drive` | Runs the complete Stage 1 pipeline: verified watch → shortlist → 6-FPS trim → 5-axis scoring → NVENC/x264 master cut → agent handoff bundle. |
@@ -234,14 +249,18 @@ Settings load automatically from process environment variables, `.env`, or `aivi
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `GEMINI_API_KEY` | *(required)* | Gemini API key (`GOOGLE_API_KEY` also accepted). |
+| `AIVIS_GEMINI_BACKEND` | `api` | Use `antigravity` to run Gemini 4 through the CLI subscription. If it fails, AIVIS stops without switching to a key. |
+| `AIVIS_AGY_BIN` | `agy` | Path to the Antigravity executable. |
+| `AIVIS_AGY_TIMEOUT_SEC` | `300` | Time limit per subscription request. |
+| `AIVIS_SYNCED_DRIVE_FOLDER` | *(unset)* | macOS path to a folder in Drive for desktop. AIVIS reads it locally when its Drive ID matches the requested folder. Other URLs use `gdrive`. |
+| `GEMINI_API_KEY` | *(unset)* | Required for API access. `GOOGLE_API_KEY` also works. |
 | `AGY_ACCOUNT` | *(unset)* | Optional Google account selector when multiple accounts are connected in `gdrive`. |
 | `AIVIS_CACHE_DIR` | `.aivis_cache` | Directory for cached raw videos, `720p30` proxies, Gemini file leases, and Layer 1 indexes. |
 | `AIVIS_RUNS_DIR` | `runs` | Default output root for `runs/<run_id>/` handoff bundles. |
 | `WATCH_MODEL` | `gemini-4-hydrogen` | Pass 1 static-window watcher model. |
 | `ESCALATION_MODEL` | `gemini-4-neon` | Self-healing re-watch model after Gate A/B failures. |
 | `DIRECTOR_MODEL` | `gemini-4-carbon` | Shortlist, 6-FPS high-resolution trim, and final escalation model. |
-| `DECISION_MODEL` | `gemini-decision-1` | Blind canary-frame audit and 5-axis calibrated rubric scorer. |
+| `DECISION_MODEL` | `gemini-decision-1` | API model for blind frame checks and scoring. Antigravity uses the escalation model (Gemini 4 Neon by default) for both. |
 | `VIDEO_CQ_OR_CRF` | `18` | Master clip quality factor (`-cq 18` for NVENC, `-crf 18` for `libx264`). |
 | `PREFER_NVENC` | `true` | Prefer NVIDIA `h264_nvenc` hardware encoding with automatic CPU fallback. |
 | `MAX_CONCURRENCY` | `4` | Maximum concurrent verification and refinement workers. |

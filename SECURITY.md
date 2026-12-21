@@ -48,4 +48,4 @@ AIVIS processes untrusted filenames, external cloud folders, local media directo
 
 ### 4. Local Cache & Media Privacy
 - Raw gameplay recordings, extracted master clips, audio stems, and run bundles remain strictly local inside gitignored `.aivis_cache/` and `runs/` directories unless you explicitly pass `--upload-drive`.
-- Full-resolution source recordings are **not** uploaded to Gemini; only downscaled `720p30` analysis proxies are uploaded via the Gemini Files API, where uploaded files expire automatically under Google's standard 48-hour server TTL.
+- The API backend uses the Gemini Files API for analysis proxies. With `AIVIS_GEMINI_BACKEND=antigravity`, the signed-in CLI sends video segments with audio, sampled frames, prompts and descriptions to Google. AIVIS starts each request in a temporary directory, disables tools and omits provider keys from the CLI environment. A subscription error stops the request.

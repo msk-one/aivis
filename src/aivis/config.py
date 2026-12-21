@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -20,6 +20,14 @@ class AivisSettings(BaseSettings):
     )
 
     # Credentials & external CLI selectors
+    gemini_backend: Literal["api", "antigravity"] = Field(
+        default="api", validation_alias="AIVIS_GEMINI_BACKEND"
+    )
+    agy_bin: str = Field(default="agy", validation_alias="AIVIS_AGY_BIN")
+    agy_timeout_sec: float = Field(default=300, gt=0, validation_alias="AIVIS_AGY_TIMEOUT_SEC")
+    synced_drive_folder: Path | None = Field(
+        default=None, validation_alias="AIVIS_SYNCED_DRIVE_FOLDER"
+    )
     gemini_api_key: str | None = Field(
         default=None,
         validation_alias=AliasChoices("GEMINI_API_KEY", "GOOGLE_API_KEY"),
@@ -47,10 +55,11 @@ class AivisSettings(BaseSettings):
     decision_model: str = "gemini-decision-1"
 
     # Pass 1 windowing & Anti-Cheat thresholds
+    force_rewatch: bool = False
     window_sec: float = 240.0
     window_overlap_sec: float = 15.0
     short_video_threshold_sec: float = 90.0
-    max_allowed_gap_sec: float = 5.0
+    max_allowed_gap_sec: float = 0.001
     max_beat_duration_sec: float = 20.0
     canaries_per_window: int = 3
     canary_min_pass_prob: float = 0.75

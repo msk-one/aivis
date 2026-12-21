@@ -158,6 +158,23 @@ def _make_index(
             proof_anchor=anchor_clutch,
         ),
     ]
+    # Fill the quiet intervals too, so verified fixtures cover the full source.
+    for start, end in [(15, 35), (55, duration_sec)]:
+        while start < end:
+            stop = min(start + 15, end)
+            beats.append(
+                beats[0].model_copy(
+                    update={
+                        "start_sec": start,
+                        "end_sec": stop,
+                        "proof_anchor": anchor_menu.model_copy(
+                            update={"offset_sec": (start + stop) / 2}
+                        ),
+                    }
+                )
+            )
+            start = stop
+    beats.sort(key=lambda beat: beat.start_sec)
     canary = CanaryCheckResult(
         timestamp_sec=45.0,
         stratum="early_mid",
@@ -183,7 +200,7 @@ def _make_index(
         relative_display_path=asset.relative_display_path,
         duration_sec=duration_sec,
         covered_ratio=1.0,
-        max_internal_gap_sec=0.5,
+        max_internal_gap_sec=0,
         total_windows_audited=1,
         escalated_windows_count=0,
         total_canaries_checked=3,
@@ -480,6 +497,75 @@ def test_shortlist_candidates_builds_compact_prompt_and_filters_invalid() -> Non
     assert "Waiting in lobby menu" not in prompt_text
 
 
+def test_build_actions_survive_the_inactive_menu_filter() -> None:
+    idx, _, _ = _make_index()
+    idx.beats[0].is_tool_interaction = True
+    idx.beats[0].summary = "The player picks Bonfire under Lights"
+    gateway = FakeGateway()
+    shortlist_candidates([idx], "Show building controls", gateway, AivisSettings())
+    prompt = gateway.text_calls[0]["prompt"]
+    assert "picks Bonfire" in prompt
+    assert "Waiting in lobby menu" not in prompt
+
+
+def test_shortlist_reserves_space_for_short_recordings_and_ignores_idle_video() -> None:
+    long, short, menu, idle = [
+        _make_index(file_id=key)[0] for key in ("long", "short", "menu", "idle")
+    ]
+    for beat in long.beats:
+        beat.is_active_gameplay = True
+    for index in (idle, menu):
+        for beat in index.beats:
+            beat.is_active_gameplay = False
+    menu.beats[0].is_tool_interaction = True
+    # Each call returns too many proposals, including IDs from other recordings.
+    gateway = FakeGateway(
+        shortlist_response=CandidateShortlistResponse(
+            candidates=[
+                ShortlistedCandidate(
+                    file_id=key,
+                    approx_start_sec=start,
+                    approx_end_sec=start + 4,
+                    initial_rationale="Place a wall",
+                )
+                for key in ("long", "short", "menu", "idle")
+                for start in (1, 6, 11, 16)
+            ]
+        )
+    )
+    picks = shortlist_candidates(
+        [long, idle, short, menu],
+        "Show tools",
+        gateway,
+        AivisSettings(),
+        per_source=True,
+        limit=5,
+    )
+    assert [c.file_id for c in picks] == ["long", "long", "long", "short", "menu"]
+    prompts = [call["prompt"] for call in gateway.text_calls]
+    assert len(prompts) == 3
+    assert all(p.count("### Video") == 1 and "file_id=idle" not in p for p in prompts)
+    assert "up to 3 " in next(p for p in prompts if "file_id=long" in p)
+    assert all("up to 1 " in p for p in prompts if "file_id=long" not in p)
+
+
+def test_shortlist_bounds_calls_and_includes_every_source_when_budget_is_small() -> None:
+    indexes = [_make_index(file_id=f"vid{i}")[0] for i in range(5)]
+    gateway = FakeGateway()
+    picks = shortlist_candidates(
+        indexes,
+        "Show tools",
+        gateway,
+        AivisSettings(max_concurrency=1),
+        per_source=True,
+        limit=2,
+    )
+    assert not picks
+    assert len(gateway.text_calls) == 2
+    prompts = "".join(call["prompt"] for call in gateway.text_calls)
+    assert all(prompts.count(f"file_id=vid{i} ") == 1 for i in range(5))
+
+
 def test_shortlist_candidates_empty_indexes_returns_empty() -> None:
     settings = AivisSettings()
     gateway = FakeGateway()
@@ -522,6 +608,7 @@ def test_refine_candidate_high_fps_clamps_boundaries_and_calls_carbon_6fps() -> 
     assert call["resolution"] == "high"
     assert call["model"] == settings.director_model
     assert call["schema_cls"] is RefinedClipAnalysis
+    assert "Omit catalog totals" in call["prompt"]
     assert call["thinking_level"] == "high"
     assert call["file_uri"] == lease.file_uri
 
@@ -1189,3 +1276,83 @@ def test_cli_run_success_overrides_and_missing_api_key(
     )
     assert err_res.exit_code == 1
     assert "Missing Gemini API Key" in err_res.stdout
+
+
+def test_no_ranking_for_failed_missing_or_partial_verification(tmp_path, monkeypatch):
+    from aivis.pipeline import orchestrator
+    from aivis.pipeline.verifier import verified_index
+
+    idx, media, lease = _make_index()
+    cfg = AivisSettings(cache_dir=tmp_path / "cache")
+    assert verified_index(idx)
+    for i, patch in enumerate(
+        [
+            {"verified_complete": False},
+            {"covered_ratio": 0.99},
+            {"window_audits": []},
+            {"file_id": "unrelated"},
+            {"max_internal_gap_sec": 0.5},
+            {
+                "window_audits": [
+                    idx.certificate.window_audits[0].model_copy(update={"gate_b_passed": False})
+                ]
+            },
+        ]
+    ):
+        bad = idx.model_copy(update={"certificate": idx.certificate.model_copy(update=patch)})
+        monkeypatch.setattr(
+            orchestrator, "run_index_pipeline", lambda bad=bad, **kw: ("root", [bad], {}, {})
+        )
+        gateway = FakeGateway()
+        with pytest.raises(ValueError, match="Incomplete watch"):
+            orchestrator.review_sources(cfg, "Show tools", tmp_path / str(i), gateway=gateway)
+        assert not gateway.text_calls and not gateway.score_calls
+        assert not (tmp_path / str(i) / "ranked.json").exists()
+        assert (tmp_path / str(i) / "indexes" / "000.json").is_file()
+        assert (
+            json.loads((tmp_path / str(i) / "watch_audit.json").read_text())[
+                "all_videos_verified_100_percent"
+            ]
+            is False
+        )
+    assert not verified_index(idx.model_copy(update={"beats": idx.beats[:-1]}))
+    for patch in ({"summary": " "}, {"start_sec": 0.5}, {"end_sec": 20.0}):
+        beats = [idx.beats[0].model_copy(update=patch), *idx.beats[1:]]
+        assert not verified_index(idx.model_copy(update={"beats": beats}))
+
+
+def test_review_only_writes_observations_and_ranks_without_cutting(tmp_path, monkeypatch):
+    from aivis.pipeline import orchestrator
+
+    idx, media, lease = _make_index(local_path=tmp_path / "private.mp4")
+    cfg = AivisSettings(cache_dir=tmp_path / "cache", gemini_backend="antigravity")
+    monkeypatch.setattr(
+        orchestrator,
+        "run_index_pipeline",
+        lambda **kw: ("root", [idx], {idx.asset.file_id: media}, {idx.asset.file_id: lease}),
+    )
+    monkeypatch.setattr(
+        orchestrator, "export_run_bundle", lambda **kw: pytest.fail("No export in review mode")
+    )
+
+    def select(**kw):
+        assert kw["per_source"]
+        return []
+
+    monkeypatch.setattr(orchestrator, "select_and_score_clips", select)
+    out = tmp_path / "review"
+    ranked = orchestrator.review_sources(cfg, "Show tools", out, gateway=FakeGateway())
+    assert json.loads(ranked.read_text())["scoring_model"] == "gemini-4-neon"
+    assert (
+        json.loads((out / "watch_audit.json").read_text())["all_videos_verified_100_percent"]
+        is True
+    )
+    obs = json.loads((out / "indexes" / "000.json").read_text())
+    assert (
+        obs["beats"]
+        and "local_source_path" not in obs["asset"]
+        and "parent_folder_id" not in obs["asset"]
+    )
+    assert not (out / "manifest.json").exists()
+    with pytest.raises(ValueError, match="empty review"):
+        orchestrator.review_sources(cfg, "Show tools", out, gateway=FakeGateway())

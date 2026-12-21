@@ -9,15 +9,15 @@ Use this skill to operate the `aivis` CLI and consume its structured Stage 1 han
 
 ## 1. Verify Environment Readiness
 
-Before running any indexing or clip extraction workflow, check Python, FFmpeg/FFprobe, NVENC hardware encoding, `gdrive` authentication, and live Gemini API connectivity:
+Before indexing, check the selected Gemini backend and your local tools.
 
 ```bash
 uv run aivis doctor --ping-gemini
 ```
 
-- Ensure `GEMINI_API_KEY` is configured in `.env` (copied from `.env.example`) or the environment.
+- Check `AIVIS_GEMINI_BACKEND`. For `api`, use `GEMINI_API_KEY` or `GOOGLE_API_KEY`. For `antigravity`, check the signed-in subscription with `agy models`. Both send media to Google. Keep the chosen backend if a request fails.
 - If `NVENC GPU` reports `CPU FALLBACK`, AIVIS automatically uses `libx264` with no extra flags required.
-- If `gdrive Auth` is missing or you are working purely offline, use `--local-dir` instead of Google Drive URLs.
+- On macOS, set `AIVIS_SYNCED_DRIVE_FOLDER` to a synced folder to use its Drive URL. AIVIS checks the Drive ID. Other URLs need `gdrive` access. For local files, use `--local-dir`.
 
 ## 2. Prefetch & Run Stage 1 Workflows
 
@@ -28,6 +28,16 @@ Downloads raw source recordings into `.aivis_cache/` (read-only) and pre-builds 
 ```bash
 uv run aivis prefetch "<DRIVE_FOLDER_URL>"
 ```
+
+### Review before cutting
+
+When the user wants a scenario or ranked moments first, run the review command with a fresh output folder.
+
+```bash
+uv run aivis review --drive-folder "<DRIVE_FOLDER_URL>" --scenario "Show the building tools in use" --deep-scan --out ./runs/review
+```
+
+Compare `indexes/` and `watch_audit.json` with the recordings in every subfolder. Each recording needs a complete timeline and passing frame checks. Report missing or failed recordings before proposing cuts. Read `ranked.json` for source times and scores. Keep useful in-game tool selections in the review. Stop here until the user approves editing.
 
 ### Run the full Stage 1 pipeline (Google Drive source)
 
@@ -43,7 +53,7 @@ uv run aivis run "<DRIVE_FOLDER_URL>" \
 
 You can also pass a UTF-8 prompt file to `--scenario path/to/scenario.md` or specify a custom output path with `--out path/to/bundle`.
 
-### Run offline on a local folder
+### Run on a local folder
 
 Skip Google Drive completely by passing `--local-dir`:
 
@@ -57,7 +67,7 @@ To build and verify the reusable Layer 1 video index without exporting clips yet
 
 ```bash
 uv run aivis index "<DRIVE_FOLDER_URL>"
-# or offline:
+# or with local recordings
 uv run aivis index --local-dir "./recordings"
 ```
 

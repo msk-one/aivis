@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,7 +23,8 @@ from aivis.models.catalog import ClipCatalogManifest
 from aivis.models.index import BaseVideoIndex
 from aivis.models.media import CachedMediaEntry, GeminiFileLease
 from aivis.pipeline.exporter import export_run_bundle
-from aivis.pipeline.selector import select_and_score_clips
+from aivis.pipeline.selector import SelectedClipPlan, select_and_score_clips
+from aivis.pipeline.verifier import require_verified_indexes, verified_index
 
 if TYPE_CHECKING:
     from aivis.gemini import GeminiGatewayProtocol
@@ -54,6 +56,10 @@ def _ensure_gateway(
     """Return the injected gateway or construct a production `GeminiGateway` after checking API key."""
     if gateway is not None:
         return gateway
+    if settings.gemini_backend == "antigravity":
+        from aivis.gemini.antigravity import AntigravityGateway
+
+        return AntigravityGateway(settings)
     if not settings.gemini_api_key or not settings.gemini_api_key.strip():
         raise MissingApiKeyError(
             "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set. "
@@ -123,7 +129,7 @@ def run_prefetch_pipeline(
     client = (
         drive_client
         if drive_client is not None
-        else GDriveClient(agy_account=settings.agy_account)
+        else GDriveClient(agy_account=settings.agy_account, synced_folder=settings.synced_drive_folder)
     )
 
     out_console.print(f"[cyan]Prefetching Google Drive folder:[/cyan] {drive_folder}")
@@ -197,6 +203,9 @@ def run_index_pipeline(
     out_console = console or Console()
     cache = CacheManager(settings.cache_dir)
 
+    force_rewatch = force_rewatch or settings.force_rewatch
+    if force_rewatch:
+        settings = settings.model_copy(update={"force_rewatch": True})
     client: GDriveClient | Any = None
     if local_dir is not None:
         resolved_local = Path(local_dir).resolve()
@@ -208,7 +217,7 @@ def run_index_pipeline(
         client = (
             drive_client
             if drive_client is not None
-            else GDriveClient(agy_account=settings.agy_account)
+            else GDriveClient(agy_account=settings.agy_account, synced_folder=settings.synced_drive_folder)
         )
         out_console.print(f"[cyan]Discovering Google Drive videos:[/cyan] {drive_folder}")
         parsed_root_id = parse_drive_id(drive_folder)
@@ -241,7 +250,10 @@ def run_index_pipeline(
     )
     if resolved_deep_scan == "":
         resolved_deep_scan = None
-    scenario_hash = CacheManager.scenario_hash(resolved_deep_scan)
+    # Invalidate pre-tool-interaction results and keep subscription/API evidence separate.
+    scenario_hash = CacheManager.scenario_hash(
+        f"v2:{settings.gemini_backend}:{resolved_deep_scan or ''}"
+    )
 
     active_gateway: GeminiGatewayProtocol | None = gateway
     video_indexes: list[BaseVideoIndex] = []
@@ -286,7 +298,7 @@ def run_index_pipeline(
             if force_rewatch
             else cache.load_video_index(asset.fingerprint, scenario_hash=scenario_hash)
         )
-        if cached_index is not None and cached_index.certificate.verified_complete:
+        if cached_index is not None and verified_index(cached_index):
             out_console.print(
                 f"  [green]Cache hit (100% verified):[/green] "
                 f"{cached_index.detected_game_title} ({len(cached_index.beats)} beats)"
@@ -294,7 +306,7 @@ def run_index_pipeline(
             video_indexes.append(cached_index)
             continue
 
-        if cached_index is not None and not cached_index.certificate.verified_complete:
+        if cached_index is not None:
             out_console.print(
                 f"  [yellow]Partial cache hit[/yellow] "
                 f"({cached_index.certificate.covered_ratio * 100:.1f}% cov, "
@@ -317,7 +329,7 @@ def run_index_pipeline(
             cache.save_video_index(repaired_index)
             status_label = (
                 "[green]REPAIRED & VERIFIED 100%[/green]"
-                if repaired_index.certificate.verified_complete
+                if verified_index(repaired_index)
                 else "[yellow]PARTIAL[/yellow]"
             )
             out_console.print(
@@ -348,7 +360,7 @@ def run_index_pipeline(
         cache.save_video_index(video_index)
         status_label = (
             "[green]VERIFIED 100%[/green]"
-            if video_index.certificate.verified_complete
+            if verified_index(video_index)
             else "[yellow]INCOMPLETE[/yellow]"
         )
         out_console.print(
@@ -362,7 +374,7 @@ def run_index_pipeline(
     return root_folder_id, video_indexes, media_by_file_id, leases_by_file_id
 
 
-def run_full_pipeline(
+def _rank_sources(
     settings: AivisSettings,
     scenario_arg: str,
     drive_folder: str | None = None,
@@ -371,12 +383,13 @@ def run_full_pipeline(
     recursive: bool = True,
     deep_scan: bool = False,
     force_rewatch: bool = False,
-    upload_drive_folder: str | None = None,
     gateway: GeminiGatewayProtocol | None = None,
     drive_client: Any = None,
     console: Console | None = None,
-) -> tuple[Path, ClipCatalogManifest]:
-    """Execute Stage 1 end-to-end: index/verify -> shortlist/trim/score -> cut/export -> optional upload."""
+    *,
+    save_observations: bool = False,
+) -> tuple[Path, str, str, str, list[BaseVideoIndex], list[SelectedClipPlan]]:
+    """Index and rank moments without writing master clips."""
     out_console = console or Console()
     scenario_prompt = resolve_scenario_text(scenario_arg)
     if not scenario_prompt:
@@ -401,6 +414,28 @@ def run_full_pipeline(
     run_dir = Path(out_dir) if out_dir is not None else (settings.runs_dir / run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    if save_observations:
+        observations = run_dir / "indexes"
+        observations.mkdir()
+        for i, index in enumerate(video_indexes):
+            (observations / f"{i:03}.json").write_text(
+                index.model_dump_json(
+                    indent=2,
+                    exclude={"asset": {"local_source_path", "parent_folder_id"}}
+                    if index.asset.local_source_path
+                    else {"asset": {"local_source_path"}},
+                ),
+                encoding="utf-8",
+            )
+    audit = {
+        "run_id": run_id,
+        "total_source_videos": len(video_indexes),
+        "all_videos_verified_100_percent": bool(video_indexes)
+        and all(verified_index(idx) for idx in video_indexes),
+        "certificates": [idx.certificate.model_dump(mode="json") for idx in video_indexes],
+    }
+    (run_dir / "watch_audit.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
+    require_verified_indexes(video_indexes)
     ranked_plans = select_and_score_clips(
         video_indexes=video_indexes,
         media_by_file_id=media_by_file_id,
@@ -408,9 +443,87 @@ def run_full_pipeline(
         scenario_prompt=scenario_prompt,
         gateway=active_gateway,
         settings=settings,
+        per_source=settings.gemini_backend == "antigravity",
         progress_cb=lambda msg: out_console.print(f"[cyan]{msg}[/cyan]"),
     )
 
+    return run_dir, run_id, root_folder_id, scenario_prompt, video_indexes, ranked_plans
+
+
+def review_sources(
+    settings: AivisSettings,
+    scenario_arg: str,
+    out_dir: Path,
+    drive_folder: str | None = None,
+    local_dir: Path | None = None,
+    deep_scan: bool = False,
+    gateway: GeminiGatewayProtocol | None = None,
+) -> Path:
+    """Save the complete descriptions and ranked source intervals without cutting media."""
+    if out_dir.exists() and any(out_dir.iterdir()):
+        raise ValueError("Choose an empty review directory to avoid mixing runs.")
+    root, run_id, _, prompt, _, plans = _rank_sources(
+        settings,
+        scenario_arg,
+        drive_folder,
+        local_dir,
+        out_dir,
+        deep_scan=deep_scan,
+        gateway=gateway,
+        save_observations=True,
+    )
+    payload = {
+        "run_id": run_id,
+        "scenario": prompt,
+        "backend": settings.gemini_backend,
+        "scoring_model": settings.escalation_model
+        if settings.gemini_backend == "antigravity"
+        else settings.decision_model,
+        "moments": [
+            {
+                "rank": rank,
+                "source_file_id": plan.source_index.asset.file_id,
+                "source": plan.source_index.asset.relative_display_path,
+                "analysis": plan.refined.model_dump(mode="json"),
+                "scores": plan.scores.model_dump(mode="json"),
+            }
+            for rank, plan in enumerate(plans, start=1)
+        ],
+    }
+    result = root / "ranked.json"
+    result.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return result
+
+
+def run_full_pipeline(
+    settings: AivisSettings,
+    scenario_arg: str,
+    drive_folder: str | None = None,
+    local_dir: Path | None = None,
+    out_dir: Path | None = None,
+    recursive: bool = True,
+    deep_scan: bool = False,
+    force_rewatch: bool = False,
+    upload_drive_folder: str | None = None,
+    gateway: GeminiGatewayProtocol | None = None,
+    drive_client: Any = None,
+    console: Console | None = None,
+) -> tuple[Path, ClipCatalogManifest]:
+    """Execute Stage 1 end-to-end: index/verify -> shortlist/trim/score -> cut/export -> optional upload."""
+    out_console = console or Console()
+    run_dir, run_id, root_folder_id, scenario_prompt, video_indexes, ranked_plans = _rank_sources(
+        settings,
+        scenario_arg,
+        drive_folder,
+        local_dir,
+        out_dir,
+        recursive,
+        deep_scan,
+        force_rewatch,
+        gateway,
+        drive_client,
+        out_console,
+    )
     out_console.print(
         f"[cyan]Exporting {len(ranked_plans)} master clip(s) and handoff bundle to[/cyan] {run_dir}"
     )

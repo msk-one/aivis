@@ -116,6 +116,7 @@ class GDriveClient:
         retry_backoff_sec: float = 2.0,
         metadata_timeout_sec: float = 60.0,
         transfer_timeout_sec: float = 3600.0,
+        synced_folder: Path | None = None,
     ) -> None:
         self.agy_account = agy_account.strip() if agy_account and agy_account.strip() else None
         self.gdrive_bin = gdrive_bin
@@ -123,6 +124,7 @@ class GDriveClient:
         self.retry_backoff_sec = max(0.0, retry_backoff_sec)
         self.metadata_timeout_sec = metadata_timeout_sec
         self.transfer_timeout_sec = transfer_timeout_sec
+        self.synced_folder = synced_folder
 
     def _build_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -372,6 +374,10 @@ class GDriveClient:
     ) -> tuple[str, list[DriveVideoAsset]]:
         """Discover all video assets under a Google Drive folder URL or ID."""
         root_id = parse_drive_id(folder_url_or_id)
+        if self.synced_folder:
+            local = self.synced_folder.expanduser().resolve()
+            if local.is_dir() and _drivefs_id(local) == root_id:
+                return root_id, discover_local_videos(local, recursive=recursive)
         root_info = self.get_info(root_id)
 
         root_mime = str(root_info.get("mimeType") or "")
@@ -613,6 +619,21 @@ class GDriveClient:
             uploaded[rel_posix] = self._upload_file(file_path, target_folder_id)
 
         return uploaded
+
+
+def _drivefs_id(folder: Path) -> str | None:
+    """Read the exact Drive for desktop item ID on macOS, never match by folder name."""
+    try:
+        result = subprocess.run(
+            ["/usr/bin/xattr", "-p", "com.google.drivefs.item-id#S", str(folder)],
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return (
+        result.stdout.decode("ascii", errors="replace").strip() if result.returncode == 0 else None
+    )
 
 
 def discover_local_videos(local_dir: Path, recursive: bool = True) -> list[DriveVideoAsset]:

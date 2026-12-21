@@ -18,6 +18,7 @@ from aivis.models.catalog import (
 )
 from aivis.models.index import BaseVideoIndex
 from aivis.models.media import CachedMediaEntry, GeminiFileLease
+from aivis.pipeline.verifier import require_verified_indexes
 
 if TYPE_CHECKING:
     from aivis.gemini import GeminiGatewayProtocol
@@ -36,9 +37,10 @@ def _build_shortlist_prompt(
     video_indexes: list[BaseVideoIndex],
     scenario_prompt: str,
     settings: AivisSettings,
+    target_candidates: int | None = None,
 ) -> str:
     """Build a compact multi-file summary prompt for Pass 2A candidate shortlisting."""
-    target_candidates = max(settings.max_clips * 2, 10)
+    target_candidates = target_candidates or max(settings.max_clips * 2, 10)
     lines: list[str] = [
         "You are an expert viral gaming video director selecting the strongest candidate clips.",
         "",
@@ -47,7 +49,13 @@ def _build_shortlist_prompt(
         "",
         "## Selection Rules",
         f"- Propose up to {target_candidates} high-potential candidate intervals across ALL videos below.",
-        "- Only select active gameplay moments (skip menus, loading screens, and dead air).",
+        "- Put the strongest first. Return an empty list if no moment fits the brief. "
+        "Do not fill unused slots with unrelated activity.",
+        "- Select active gameplay and relevant player interactions with in-game tools. "
+        "For building and tutorial briefs include selection menus, filters, placement controls "
+        "and the visible result. Skip unrelated menus, loading screens and dead air.",
+        "- Judge actions by their visible results. Ignore catalog totals and small HUD counters "
+        "in the indexed descriptions. Do not copy them into the rationale.",
         f"- Prefer moments that can cleanly resolve into {settings.min_clip_sec:.1f}s–{settings.max_clip_sec:.1f}s clips.",
         "- Use exact `file_id` values from the catalog below and absolute timestamps in seconds.",
         "- Ensure `0 <= approx_start_sec < approx_end_sec <= video_duration_sec`.",
@@ -56,7 +64,7 @@ def _build_shortlist_prompt(
     ]
 
     for idx in video_indexes:
-        active_beats = [b for b in idx.beats if b.is_active_gameplay]
+        active_beats = [b for b in idx.beats if b.is_active_gameplay or b.is_tool_interaction]
         lines.append(
             f"### Video file_id={idx.asset.file_id} | path={idx.asset.relative_display_path} "
             f"| game={idx.detected_game_title} | duration={idx.probe.duration_sec:.2f}s"
@@ -69,7 +77,8 @@ def _build_shortlist_prompt(
             speech_part = f" | speech/sfx: {beat.speech_or_sfx_note}" if beat.speech_or_sfx_note else ""
             lines.append(
                 f"  - [{beat.start_sec:.2f}s..{beat.end_sec:.2f}s] "
-                f"intensity={beat.action_intensity}/10 audio={beat.audio_reaction_intensity}/10 "
+                f"tool_action={beat.is_tool_interaction} intensity={beat.action_intensity}/10 "
+                f"audio={beat.audio_reaction_intensity}/10 "
                 f"tags=[{tags_str}] {beat.summary}{speech_part}"
             )
 
@@ -109,8 +118,16 @@ def _build_refine_prompt(
             f"from the start of the full source video (0.0 to {video_index.probe.duration_sec:.2f}s), "
             "with `action_start_sec <= peak_sec <= action_end_sec`.",
             "- Set `reject_clip=true` (and explain `rejection_reason`) if high-FPS inspection reveals "
-            "pause menus, loading screens, glitches, severe frame drops, or a weak/non-existent payoff.",
-            "- Provide a punchy `headline`, rich `visual_description`, `scenario_fit_rationale`, "
+            "idle pause menus, loading screens, glitches, severe frame drops, or no payoff. "
+            "A relevant tool selection in a menu is a valid action. Preserve legible controls "
+            "through placement and the visible result when the brief calls for them.",
+            "- Verify the proposed description against the video. Distinguish previews from "
+            "confirmed placements. If a control is unclear, describe only what visibly changes. "
+            "Do not infer a key press, toggle or feature from the initial rationale.",
+            "- Omit catalog totals, item budgets and small HUD counters from all fields. "
+            "Use the object and visible change in the headline. Only include a measurement "
+            "if it is legible and important to the action.",
+            "- Provide a concise `headline`, accurate `visual_description`, `scenario_fit_rationale`, "
             "`editorial_hook_tags`, `pacing_curve`, timestamped `transcript` (timed relative to clip start), "
             "`notable_sound_cues`, continuity metadata (`game_title`, `map_or_zone`, "
             "`loadout_or_character`, `visual_tone`), and 9:16 vertical reframing coordinates "
@@ -124,12 +141,47 @@ def shortlist_candidates(
     scenario_prompt: str,
     gateway: GeminiGatewayProtocol,
     settings: AivisSettings,
+    *,
+    per_source: bool = False,
+    limit: int | None = None,
 ) -> list[ShortlistedCandidate]:
     """Pass 2A: Ask Gemini 4 Carbon to propose scenario-matched candidates across all videos."""
-    if not video_indexes:
+    if not video_indexes or (limit is not None and limit <= 0):
         return []
 
-    prompt = _build_shortlist_prompt(video_indexes, scenario_prompt, settings)
+    if per_source:
+        # A long first recording can consume every proposal in a single large prompt.
+        # Reserve a look at each eligible source before allocating extra proposals.
+        counts = {
+            idx.asset.file_id: sum(b.is_active_gameplay or b.is_tool_interaction for b in idx.beats)
+            for idx in video_indexes
+        }
+        sources = [idx for idx in video_indexes if counts[idx.asset.file_id]]
+        if not sources:
+            return []
+        budget = limit or max(settings.max_clips * 2, 10)
+        # Keep the number of calls bounded even for folders with many tiny recordings.
+        groups: list[list[BaseVideoIndex]] = [[] for _ in range(min(budget, len(sources)))]
+        for i, idx in enumerate(sources):
+            groups[i % len(groups)].append(idx)
+        weights = [sum(counts[idx.asset.file_id] for idx in group) for group in groups]
+        slots = [1] * len(groups)
+        for _ in range(min(budget, sum(weights)) - len(groups)):
+            largest = max(range(len(groups)), key=lambda n: weights[n] / slots[n])
+            slots[largest] += 1
+
+        def propose(n: int) -> list[ShortlistedCandidate]:
+            return shortlist_candidates(
+                groups[n], scenario_prompt, gateway, settings, limit=slots[n]
+            )
+
+        workers = max(1, min(settings.max_concurrency, len(groups)))
+        if workers == 1:
+            return [item for n in range(len(groups)) for item in propose(n)]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return [item for batch in pool.map(propose, range(len(groups))) for item in batch]
+
+    prompt = _build_shortlist_prompt(video_indexes, scenario_prompt, settings, limit)
     response: CandidateShortlistResponse = gateway.generate_structured_text(
         model=settings.director_model,
         prompt=prompt,
@@ -162,7 +214,7 @@ def shortlist_candidates(
         else:
             valid_candidates.append(cand)
 
-    return valid_candidates
+    return valid_candidates[:limit]
 
 
 def refine_candidate_high_fps(
@@ -301,9 +353,16 @@ def select_and_score_clips(
     gateway: GeminiGatewayProtocol,
     settings: AivisSettings,
     progress_cb: Callable[[str], None] | None = None,
+    *,
+    per_source: bool = False,
+    shortlist_limit: int | None = None,
 ) -> list[SelectedClipPlan]:
     """Orchestrate Pass 2A shortlist -> Pass 2B high-FPS trim -> calibrated scoring -> rank & dedup."""
 
+    require_verified_indexes(video_indexes)
+    source_ids = {idx.asset.file_id for idx in video_indexes}
+    if source_ids != media_by_file_id.keys() or source_ids != leases_by_file_id.keys():
+        raise ValueError("A verified index and media handle are required for every source.")
     progress_lock = Lock()
 
     def _notify(msg: str) -> None:
@@ -317,6 +376,8 @@ def select_and_score_clips(
         scenario_prompt=scenario_prompt,
         gateway=gateway,
         settings=settings,
+        per_source=per_source,
+        limit=shortlist_limit,
     )
     _notify(f"Shortlisted {len(candidates)} valid candidate interval(s).")
 
@@ -346,7 +407,12 @@ def select_and_score_clips(
         if refined is None:
             return None
 
-        _notify(f"Scoring refined clip '{refined.headline}' with {settings.decision_model}...")
+        judge = (
+            settings.escalation_model
+            if settings.gemini_backend == "antigravity"
+            else settings.decision_model
+        )
+        _notify(f"Scoring refined clip '{refined.headline}' with {judge}...")
         clip_summary = (
             f"Headline: {refined.headline}\n"
             f"Visual Description: {refined.visual_description}\n"
