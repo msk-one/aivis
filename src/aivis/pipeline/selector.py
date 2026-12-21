@@ -54,6 +54,8 @@ def _build_shortlist_prompt(
         "- Select active gameplay and relevant player interactions with in-game tools. "
         "For building and tutorial briefs include selection menus, filters, placement controls "
         "and the visible result. Skip unrelated menus, loading screens and dead air.",
+        "- Judge actions by their visible results. Ignore catalog totals and small HUD counters "
+        "in the indexed descriptions. Do not copy them into the rationale.",
         f"- Prefer moments that can cleanly resolve into {settings.min_clip_sec:.1f}s–{settings.max_clip_sec:.1f}s clips.",
         "- Use exact `file_id` values from the catalog below and absolute timestamps in seconds.",
         "- Ensure `0 <= approx_start_sec < approx_end_sec <= video_duration_sec`.",
@@ -122,7 +124,10 @@ def _build_refine_prompt(
             "- Verify the proposed description against the video. Distinguish previews from "
             "confirmed placements. If a control is unclear, describe only what visibly changes. "
             "Do not infer a key press, toggle or feature from the initial rationale.",
-            "- Provide a punchy `headline`, rich `visual_description`, `scenario_fit_rationale`, "
+            "- Omit catalog totals, item budgets and small HUD counters from all fields. "
+            "Use the object and visible change in the headline. Only include a measurement "
+            "if it is legible and important to the action.",
+            "- Provide a concise `headline`, accurate `visual_description`, `scenario_fit_rationale`, "
             "`editorial_hook_tags`, `pacing_curve`, timestamped `transcript` (timed relative to clip start), "
             "`notable_sound_cues`, continuity metadata (`game_title`, `map_or_zone`, "
             "`loadout_or_character`, `visual_tone`), and 9:16 vertical reframing coordinates "

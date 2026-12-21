@@ -608,6 +608,7 @@ def test_refine_candidate_high_fps_clamps_boundaries_and_calls_carbon_6fps() -> 
     assert call["resolution"] == "high"
     assert call["model"] == settings.director_model
     assert call["schema_cls"] is RefinedClipAnalysis
+    assert "Omit catalog totals" in call["prompt"]
     assert call["thinking_level"] == "high"
     assert call["file_uri"] == lease.file_uri
 

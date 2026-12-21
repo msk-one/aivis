@@ -200,6 +200,8 @@ def test_build_watch_prompt_contains_anti_cheat_and_modes() -> None:
     assert "465.00" in prompt
     assert "600.00" in prompt
     assert "10-15" in prompt
+    assert "omit catalog totals" in prompt
+    assert "static idle shots" in prompt
     assert "ABSOLUTE" in prompt
     assert "FFmpeg" in prompt
     assert "insane sniper noscope clutches" in prompt
