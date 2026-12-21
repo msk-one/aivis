@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -16,7 +17,7 @@ from pydantic import BaseModel, Field, ValidationError
 from aivis.config import AivisSettings
 from aivis.gemini.client import _CLIP_SCORING_RUBRIC, combine_scores
 from aivis.models.catalog import CalibratedClipScores
-from aivis.models.index import VisualProofAnchor
+from aivis.models.index import VisualProofAnchor, WindowWatchResponse
 from aivis.models.media import GeminiFileLease
 
 T = TypeVar("T", bound=BaseModel)
@@ -313,6 +314,32 @@ class AntigravityGateway:
                 "blob": base64.b64encode(data).decode(),
             },
         }
+        media = [video]
+        if schema_cls is WindowWatchResponse and 0.2 <= end_sec - start_sec <= 60:
+            # Short clips often contain rapidly changing menus. Include uniformly
+            # spaced time references before the watcher chooses any proof anchors.
+            # Verification still draws its own frames in a separate, blind session.
+            from aivis.media.ffmpeg import extract_canary_frame_jpeg
+
+            count = min(12, math.ceil((end_sec - start_sec) / 3))
+            for i in range(count):
+                ts = start_sec + (i + 0.5) * (end_sec - start_sec) / count
+                jpeg = extract_canary_frame_jpeg(self._media[file_uri], ts, end_sec)
+                media.append({"type": "text", "text": f"Reference {i + 1}, source time {ts:.3f}s"})
+                media.append(
+                    {
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "data": base64.b64encode(jpeg).decode(),
+                    }
+                )
+            prompt += (
+                "\nWatch the entire MP4 with sound. The numbered JPEGs are additional time "
+                "references from the same recording, in chronological order. Use them to "
+                "locate actions in the video. Where one falls inside a beat, prefer its exact "
+                "source time for the visual proof and report only what that frame shows. "
+                "Describe brief changes between references using the video."
+            )
         return self._invoke(
             model,
             thinking_level,
@@ -320,7 +347,7 @@ class AntigravityGateway:
             f"{end_sec:.3f}. Use absolute source seconds, never local time or MM.SS. "
             "If media is missing, return an error instead of guessing.",
             schema_cls,
-            video,
+            media,
         )
 
     def generate_structured_text(

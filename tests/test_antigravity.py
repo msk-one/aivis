@@ -207,3 +207,41 @@ def test_multi_frame_verdicts_require_complete_ordered_results(
     for _ in range(3):
         with pytest.raises(ValueError, match="numbered verdict"):
             g.verify_canary_frames(frames, "Example")
+
+
+def test_short_video_watcher_gets_video_and_absolute_time_references(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    g = AntigravityGateway(AivisSettings(gemini_backend="antigravity"))
+    path = tmp_path / "example.mp4"
+    path.write_bytes(b"mp4")
+    lease = g.ensure_file_uploaded(path, "example", None)
+    monkeypatch.setattr(agy, "_segment", lambda *args: b"original video with audio")
+    seen = []
+
+    def frame(src, ts, duration):
+        assert src == path.resolve()
+        assert 90 <= ts < duration == 99
+        seen.append(ts)
+        return b"reference"
+
+    async def request(settings, model, blocks):
+        assert base64.b64decode(blocks[0]["resource"]["blob"]) == b"original video with audio"
+        assert [b["type"] for b in blocks[1:-1]] == ["text", "image"] * 3
+        assert "91.500s" in blocks[1]["text"] and "97.500s" in blocks[5]["text"]
+        return '{"detected_game_title":"Test","window_summary":"Menu","beats":[]}'
+
+    monkeypatch.setattr("aivis.media.ffmpeg.extract_canary_frame_jpeg", frame)
+    monkeypatch.setattr(agy, "_request", request)
+    g.analyze_video_window(
+        lease.file_uri,
+        "video/mp4",
+        90,
+        99,
+        2,
+        "high",
+        "gemini-4-neon",
+        "Test",
+        agy.WindowWatchResponse,
+    )
+    assert seen == [91.5, 94.5, 97.5]
