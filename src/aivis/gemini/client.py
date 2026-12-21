@@ -623,25 +623,7 @@ class GeminiGateway:
             scaled[axis] = max(0.0, min(100.0, (float(ans.score) / 4.0) * 100.0))
             confidences.append(max(0.0, min(1.0, float(ans.confidence))))
 
-        composite = (
-            scaled["scenario_relevance"] * self.settings.weight_scenario_relevance
-            + scaled["virality_potential"] * self.settings.weight_virality_potential
-            + scaled["hook_strength_first_2s"] * self.settings.weight_hook_strength_first_2s
-            + scaled["visual_clarity"] * self.settings.weight_visual_clarity
-            + scaled["audio_reaction_energy"] * self.settings.weight_audio_reaction_energy
-        )
-        composite = max(0.0, min(100.0, composite))
-        mean_conf = sum(confidences) / len(confidences) if confidences else 0.0
-
-        return CalibratedClipScores(
-            composite_score=composite,
-            scenario_relevance=scaled["scenario_relevance"],
-            virality_potential=scaled["virality_potential"],
-            hook_strength_first_2s=scaled["hook_strength_first_2s"],
-            visual_clarity=scaled["visual_clarity"],
-            audio_reaction_energy=scaled["audio_reaction_energy"],
-            mean_confidence=max(0.0, min(1.0, mean_conf)),
-        )
+        return combine_scores(self.settings, scaled, confidences)
 
     def ping(self) -> tuple[bool, str]:
         if self._v1_client is None and not self.settings.gemini_api_key:
@@ -661,3 +643,16 @@ class GeminiGateway:
         except Exception as exc:  # noqa: BLE001
             safe_exc = redact_secrets(str(exc), extra_secrets=(self.settings.gemini_api_key,))
             return False, f"Gemini API ping failed: {safe_exc}"
+
+
+def combine_scores(
+    settings: AivisSettings, scaled: dict[str, float], confidences: list[float]
+) -> CalibratedClipScores:
+    composite = sum(
+        scaled[axis] * getattr(settings, f"weight_{axis}") for axis in _CLIP_SCORING_RUBRIC
+    )
+    return CalibratedClipScores(
+        composite_score=max(0.0, min(100.0, composite)),
+        mean_confidence=sum(confidences) / len(confidences),
+        **scaled,
+    )

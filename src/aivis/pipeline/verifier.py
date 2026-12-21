@@ -10,7 +10,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Lock
 
+from pydantic import TypeAdapter, ValidationError
+
 from aivis.config import AivisSettings
+from aivis.drive.cache import _atomic_write_text
 from aivis.gemini.client import GeminiGatewayProtocol
 from aivis.models.index import (
     BaseVideoIndex,
@@ -26,6 +29,65 @@ from aivis.pipeline.watcher import compute_watch_windows, stitch_window_beats, w
 
 _ANCHOR_OFFSET_TOLERANCE_SEC = 2.0
 _MIN_SPLIT_WINDOW_SEC = 30.0
+_WindowResult = tuple[
+    list[WindowAuditRecord],
+    list[WindowAuditRecord],
+    list[WindowWatchResponse],
+    list[list[MicroBeat]],
+    int,
+]
+_WINDOW_RESULT = TypeAdapter(_WindowResult)
+_TIME_EPSILON = 0.001  # Media window boundaries are stored to the nearest millisecond.
+
+
+def _audited_duration(audits: list[WindowAuditRecord], duration: float, start: float = 0.0) -> bool:
+    """Passing replacement windows must cover any earlier failed attempts."""
+    cursor = start
+    for audit in sorted(audits, key=lambda a: a.window_start_sec):
+        if not (audit.overall_passed and audit.gate_a_passed and audit.gate_b_passed):
+            continue
+        samples = audit.canary_results
+        if (
+            not start <= audit.window_start_sec < audit.window_end_sec <= duration + _TIME_EPSILON
+            or not samples
+            or any(
+                not audit.window_start_sec - _TIME_EPSILON
+                <= c.timestamp_sec
+                <= audit.window_end_sec + _TIME_EPSILON
+                for c in samples
+            )
+            or sum(not c.passed for c in samples) > (1 if len(samples) > 2 else 0)
+        ):
+            return False
+        if audit.window_start_sec > cursor + _TIME_EPSILON:
+            return False
+        cursor = max(cursor, audit.window_end_sec)
+    return duration > start and cursor > start and cursor >= duration - _TIME_EPSILON
+
+
+def verified_index(index: BaseVideoIndex) -> bool:
+    cert = index.certificate
+    duration = index.probe.duration_sec
+    return (
+        cert.verified_complete
+        and cert.file_id == index.asset.file_id
+        and abs(cert.duration_sec - duration) <= _TIME_EPSILON
+        and (1 - cert.covered_ratio) * duration <= _TIME_EPSILON
+        and cert.max_internal_gap_sec <= _TIME_EPSILON
+        and bool(index.beats)
+        and _compute_timeline_max_gap(index.beats, duration) <= _TIME_EPSILON
+        and _audited_duration(cert.window_audits, duration)
+    )
+
+
+def require_verified_indexes(indexes: list[BaseVideoIndex]) -> None:
+    if not indexes or len({idx.asset.file_id for idx in indexes}) != len(indexes):
+        raise ValueError("Expected a nonempty index with distinct source IDs.")
+    failures = [idx.asset.relative_display_path for idx in indexes if not verified_index(idx)]
+    if failures:
+        raise ValueError(
+            "Incomplete watch verification. Reindex before ranking: " + ", ".join(failures)
+        )
 
 
 def _normalize_anchor_text(anchor: VisualProofAnchor) -> str:
@@ -241,6 +303,52 @@ def select_canary_targets(
     return selected
 
 
+def _check_frames(
+    response: WindowWatchResponse,
+    start: float,
+    end: float,
+    duration: float,
+    count: int,
+    gateway: GeminiGatewayProtocol,
+    extractor: Callable[[Path, float, float | None], bytes],
+    source: Path,
+    threshold: float,
+) -> list[CanaryCheckResult]:
+    targets = select_canary_targets(response.beats, start, end, count)
+    if not targets:
+        return []
+    frames = []
+    for _, beat in targets:
+        ts = max(0.0, min(duration, beat.proof_anchor.offset_sec))
+        frames.append((extractor(source, ts, duration), ts, beat.proof_anchor))
+    batch = getattr(gateway, "verify_canary_frames", None)
+    if callable(batch) and len(frames) > 1:
+        verdicts = batch(frames, response.detected_game_title)
+    else:
+        verdicts = [
+            gateway.verify_canary_frame(
+                jpeg_bytes=jpeg,
+                timestamp_sec=ts,
+                anchor=anchor,
+                detected_game=response.detected_game_title,
+            )
+            for jpeg, ts, anchor in frames
+        ]
+    return [
+        CanaryCheckResult(
+            timestamp_sec=ts,
+            stratum=stratum,
+            claimed_anchor=anchor,
+            match_probability=probability,
+            confidence=confidence,
+            passed=probability >= threshold,
+        )
+        for (stratum, _), (_, ts, anchor), (probability, confidence) in zip(
+            targets, frames, verdicts, strict=True
+        )
+    ]
+
+
 def _evaluate_gate_b(
     canary_results: list[CanaryCheckResult],
     settings: AivisSettings,
@@ -287,7 +395,8 @@ def _resolve_detected_game_title(responses: list[WindowWatchResponse]) -> str:
     return Counter(titles).most_common(1)[0][0]
 
 
-def watch_and_verify_video(
+def _watch_windows(
+    windows: list[tuple[float, float]],
     media_entry: CachedMediaEntry,
     lease: GeminiFileLease,
     gateway: GeminiGatewayProtocol,
@@ -295,8 +404,8 @@ def watch_and_verify_video(
     deep_scan_scenario: str | None = None,
     frame_extractor: Callable[[Path, float, float | None], bytes] | None = None,
     progress_cb: Callable[[str], None] | None = None,
-) -> BaseVideoIndex:
-    """Run exhaustive Pass 1 video watch with Gate A + Gate B anti-cheat and self-healing escalation."""
+) -> list[_WindowResult]:
+    """Analyze the given intervals. Only a full recording can receive a certificate."""
     if frame_extractor is None:
         from aivis.media.ffmpeg import extract_canary_frame_jpeg
 
@@ -310,20 +419,10 @@ def watch_and_verify_video(
         else media_entry.raw_local_path
     )
     duration_sec = media_entry.probe.duration_sec
-    windows = compute_watch_windows(
-        duration_sec=duration_sec,
-        window_sec=settings.window_sec,
-        overlap_sec=settings.window_overlap_sec,
-    )
 
     pass1_fps = 2.0 if duration_sec <= settings.short_video_threshold_sec else 1.0
     pass1_resolution = "high"
 
-    all_window_audits: list[WindowAuditRecord] = []
-    final_audits: list[WindowAuditRecord] = []
-    accepted_responses: list[WindowWatchResponse] = []
-    accepted_window_beats: list[list[MicroBeat]] = []
-    escalated_windows_count = 0
     progress_lock = Lock()
 
     def _emit(msg: str) -> None:
@@ -365,33 +464,21 @@ def watch_and_verify_video(
             max_beat_duration_sec=settings.max_beat_duration_sec,
         )
 
-        canary_targets = select_canary_targets(
-            beats=resp.beats,
-            window_start=w_start,
-            window_end=w_end,
-            count=settings.canaries_per_window,
+        _emit(
+            f"Observed {len(resp.beats)} beats [{w_start:.1f}, {w_end:.1f}] "
+            f"coverage={'pass' if gate_a_passed else gate_a_issues}"
         )
-        canary_results: list[CanaryCheckResult] = []
-        for stratum, beat in canary_targets:
-            ts = max(0.0, min(duration_sec, beat.proof_anchor.offset_sec))
-            jpeg_bytes = extractor(frame_source_path, ts, duration_sec)
-            match_prob, confidence = gateway.verify_canary_frame(
-                jpeg_bytes=jpeg_bytes,
-                timestamp_sec=ts,
-                anchor=beat.proof_anchor,
-                detected_game=resp.detected_game_title,
-            )
-            canary_results.append(
-                CanaryCheckResult(
-                    timestamp_sec=ts,
-                    stratum=stratum,
-                    claimed_anchor=beat.proof_anchor,
-                    match_probability=match_prob,
-                    confidence=confidence,
-                    passed=match_prob >= settings.canary_min_pass_prob,
-                )
-            )
-
+        canary_results = _check_frames(
+            resp,
+            w_start,
+            w_end,
+            duration_sec,
+            settings.canaries_per_window,
+            gateway,
+            extractor,
+            frame_source_path,
+            settings.canary_min_pass_prob,
+        )
         gate_b_passed = _evaluate_gate_b(canary_results, settings)
         overall_passed = gate_a_passed and gate_b_passed
         record = WindowAuditRecord(
@@ -407,17 +494,59 @@ def watch_and_verify_video(
             gate_b_passed=gate_b_passed,
             overall_passed=overall_passed,
         )
+        _emit(
+            f"Checked [{w_start:.1f}, {w_end:.1f}] "
+            f"frame matches={[round(c.match_probability, 2) for c in canary_results]}"
+        )
         return resp, record
 
-    def _process_single_window(
-        bounds: tuple[float, float],
-    ) -> tuple[
-        list[WindowAuditRecord],
-        list[WindowAuditRecord],
-        list[WindowWatchResponse],
-        list[list[MicroBeat]],
-        int,
-    ]:
+    def _process_single_window(bounds: tuple[float, float]) -> _WindowResult:
+        # A long video may outlast one subscription session. Keep only successful
+        # windows so a transient failure never discards hours of verified work.
+        if settings.gemini_backend != "antigravity" or len(windows) < 2:
+            return _inspect_window(bounds)
+        key = hashlib.sha256(
+            repr(
+                (
+                    "window-v1",
+                    media_entry.asset.fingerprint,
+                    bounds,
+                    duration_sec,
+                    deep_scan_scenario,
+                    settings.watch_model,
+                    settings.escalation_model,
+                    settings.director_model,
+                    pass1_fps,
+                    settings.max_allowed_gap_sec,
+                    settings.max_beat_duration_sec,
+                    settings.canaries_per_window,
+                    settings.canary_min_pass_prob,
+                    settings.canary_hard_fail_prob,
+                )
+            ).encode()
+        ).hexdigest()
+        checkpoint = settings.cache_dir / "windows" / f"{key}.json"
+        if settings.force_rewatch:
+            checkpoint.unlink(missing_ok=True)
+        elif checkpoint.is_file():
+            try:
+                stored = _WINDOW_RESULT.validate_json(checkpoint.read_bytes())
+                if (
+                    _audited_duration(stored[1], bounds[1], start=bounds[0])
+                    and all(a.overall_passed for a in stored[1])
+                    and stored[3] == [response.beats for response in stored[2]]
+                ):
+                    _emit(f"Resuming verified window {bounds}")
+                    return stored
+            except (OSError, ValidationError):
+                pass
+        result = _inspect_window(bounds)
+        if result[1] and all(a.overall_passed for a in result[1]):
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(checkpoint, _WINDOW_RESULT.dump_json(result).decode())
+        return result
+
+    def _inspect_window(bounds: tuple[float, float]) -> _WindowResult:
         w_start, w_end = bounds
         local_all_audits: list[WindowAuditRecord] = []
         local_final_audits: list[WindowAuditRecord] = []
@@ -483,12 +612,45 @@ def watch_and_verify_video(
 
         return local_all_audits, local_final_audits, local_responses, local_beats, local_escalated
 
-    max_workers = min(max(1, len(windows)), max(1, settings.max_concurrency))
-    if max_workers <= 1 or len(windows) <= 1:
-        window_results = [_process_single_window(w) for w in windows]
-    else:
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            window_results = list(executor.map(_process_single_window, windows))
+    max_workers = min(len(windows), max(1, settings.max_concurrency))
+    if max_workers <= 1:
+        return [_process_single_window(w) for w in windows]
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        return list(executor.map(_process_single_window, windows))
+
+
+def watch_and_verify_video(
+    media_entry: CachedMediaEntry,
+    lease: GeminiFileLease,
+    gateway: GeminiGatewayProtocol,
+    settings: AivisSettings,
+    deep_scan_scenario: str | None = None,
+    frame_extractor: Callable[[Path, float, float | None], bytes] | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+) -> BaseVideoIndex:
+    """Run exhaustive Pass 1 video watch with Gate A + Gate B anti-cheat and self-healing escalation."""
+    duration_sec = media_entry.probe.duration_sec
+    windows = compute_watch_windows(
+        duration_sec=duration_sec,
+        window_sec=settings.window_sec,
+        overlap_sec=settings.window_overlap_sec,
+    )
+
+    window_results = _watch_windows(
+        windows,
+        media_entry,
+        lease,
+        gateway,
+        settings,
+        deep_scan_scenario,
+        frame_extractor,
+        progress_cb,
+    )
+    all_window_audits: list[WindowAuditRecord] = []
+    final_audits: list[WindowAuditRecord] = []
+    accepted_responses: list[WindowWatchResponse] = []
+    accepted_window_beats: list[list[MicroBeat]] = []
+    escalated_windows_count = 0
 
     for loc_all, loc_final, loc_resp, loc_beats, loc_esc in window_results:
         all_window_audits.extend(loc_all)
@@ -514,7 +676,9 @@ def watch_and_verify_video(
     verified_complete = (
         bool(final_audits)
         and all(a.overall_passed for a in final_audits)
-        and max_internal_gap_sec <= settings.max_allowed_gap_sec + 1e-6
+        and max_internal_gap_sec <= _TIME_EPSILON
+        and duration_sec - covered_sec <= _TIME_EPSILON
+        and _audited_duration(final_audits, duration_sec)
     )
 
     certificate = WatchIntegrityCertificate(
@@ -595,12 +759,20 @@ def repair_incomplete_video_index(
     gaps = find_uncovered_gaps(
         existing_index.beats,
         duration_sec=duration_sec,
-        min_gap_sec=settings.max_allowed_gap_sec,
+        min_gap_sec=_TIME_EPSILON,
     )
 
-    if not gaps and existing_cert.mean_canary_match_prob >= 0.72:
-        upgraded_cert = existing_cert.model_copy(update={"verified_complete": True})
-        return existing_index.model_copy(update={"certificate": upgraded_cert})
+    # A high historical mean cannot overrule failed or missing frame checks.
+    if not gaps or not existing_cert.window_audits:
+        return watch_and_verify_video(
+            media_entry=media_entry,
+            lease=lease,
+            gateway=gateway,
+            settings=settings,
+            deep_scan_scenario=deep_scan_scenario,
+            frame_extractor=frame_extractor,
+            progress_cb=progress_cb,
+        )
 
     if frame_extractor is None:
         from aivis.media.ffmpeg import extract_canary_frame_jpeg
@@ -630,15 +802,6 @@ def repair_incomplete_video_index(
                 if seg_end >= padded_end:
                     break
                 cursor = seg_end
-
-    # If there were no gaps but mean_canary_match_prob was < 0.72, re-watch failed audit windows only.
-    if not repair_windows:
-        failed_spans = [
-            (a.window_start_sec, a.window_end_sec)
-            for a in existing_cert.window_audits
-            if not a.overall_passed
-        ]
-        repair_windows = failed_spans[-2:] if failed_spans else [(0.0, min(duration_sec, settings.window_sec))]
 
     new_audits: list[WindowAuditRecord] = []
     repaired_window_beats: list[list[MicroBeat]] = []
@@ -677,32 +840,17 @@ def repair_incomplete_video_index(
                 max_allowed_gap_sec=settings.max_allowed_gap_sec,
                 max_beat_duration_sec=settings.max_beat_duration_sec,
             )
-            canary_targets = select_canary_targets(
-                beats=resp.beats,
-                window_start=w_start,
-                window_end=w_end,
-                count=settings.canaries_per_window,
+            canary_results = _check_frames(
+                resp,
+                w_start,
+                w_end,
+                duration_sec,
+                settings.canaries_per_window,
+                gateway,
+                extractor,
+                frame_source_path,
+                settings.canary_min_pass_prob,
             )
-            canary_results: list[CanaryCheckResult] = []
-            for stratum, beat in canary_targets:
-                ts = max(0.0, min(duration_sec, beat.proof_anchor.offset_sec))
-                jpeg_bytes = extractor(frame_source_path, ts, duration_sec)
-                match_prob, confidence = gateway.verify_canary_frame(
-                    jpeg_bytes=jpeg_bytes,
-                    timestamp_sec=ts,
-                    anchor=beat.proof_anchor,
-                    detected_game=resp.detected_game_title,
-                )
-                canary_results.append(
-                    CanaryCheckResult(
-                        timestamp_sec=ts,
-                        stratum=stratum,
-                        claimed_anchor=beat.proof_anchor,
-                        match_probability=match_prob,
-                        confidence=confidence,
-                        passed=match_prob >= settings.canary_min_pass_prob,
-                    )
-                )
             gate_b_passed = _evaluate_gate_b(canary_results, settings)
             overall_passed = gate_a_passed and gate_b_passed
             audit_rec = WindowAuditRecord(
@@ -723,7 +871,7 @@ def repair_incomplete_video_index(
             if overall_passed or settings.max_escalation_attempts < 2:
                 break
 
-        if chosen_resp is not None and chosen_resp.beats:
+        if chosen_resp is not None and chosen_resp.beats and new_audits[-1].overall_passed:
             repaired_responses.append(chosen_resp)
             repaired_window_beats.append(chosen_resp.beats)
 
@@ -752,8 +900,10 @@ def repair_incomplete_video_index(
         updated_mean_prob = existing_cert.mean_canary_match_prob
 
     verified_complete = (
-        max_internal_gap_sec <= settings.max_allowed_gap_sec + 1e-6
-        and updated_mean_prob >= 0.72
+        max_internal_gap_sec <= _TIME_EPSILON
+        and duration_sec - covered_sec <= _TIME_EPSILON
+        and _audited_duration(combined_audits, duration_sec)
+        and len(repaired_responses) == len(repair_windows)
     )
 
     updated_cert = existing_cert.model_copy(

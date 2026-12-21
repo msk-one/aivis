@@ -18,6 +18,7 @@ from aivis.models.catalog import (
 )
 from aivis.models.index import BaseVideoIndex
 from aivis.models.media import CachedMediaEntry, GeminiFileLease
+from aivis.pipeline.verifier import require_verified_indexes
 
 if TYPE_CHECKING:
     from aivis.gemini import GeminiGatewayProtocol
@@ -47,7 +48,9 @@ def _build_shortlist_prompt(
         "",
         "## Selection Rules",
         f"- Propose up to {target_candidates} high-potential candidate intervals across ALL videos below.",
-        "- Only select active gameplay moments (skip menus, loading screens, and dead air).",
+        "- Select active gameplay and relevant player interactions with in-game tools. "
+        "For building and tutorial briefs include selection menus, filters, placement controls "
+        "and the visible result. Skip unrelated menus, loading screens and dead air.",
         f"- Prefer moments that can cleanly resolve into {settings.min_clip_sec:.1f}s–{settings.max_clip_sec:.1f}s clips.",
         "- Use exact `file_id` values from the catalog below and absolute timestamps in seconds.",
         "- Ensure `0 <= approx_start_sec < approx_end_sec <= video_duration_sec`.",
@@ -56,7 +59,7 @@ def _build_shortlist_prompt(
     ]
 
     for idx in video_indexes:
-        active_beats = [b for b in idx.beats if b.is_active_gameplay]
+        active_beats = [b for b in idx.beats if b.is_active_gameplay or b.is_tool_interaction]
         lines.append(
             f"### Video file_id={idx.asset.file_id} | path={idx.asset.relative_display_path} "
             f"| game={idx.detected_game_title} | duration={idx.probe.duration_sec:.2f}s"
@@ -69,7 +72,8 @@ def _build_shortlist_prompt(
             speech_part = f" | speech/sfx: {beat.speech_or_sfx_note}" if beat.speech_or_sfx_note else ""
             lines.append(
                 f"  - [{beat.start_sec:.2f}s..{beat.end_sec:.2f}s] "
-                f"intensity={beat.action_intensity}/10 audio={beat.audio_reaction_intensity}/10 "
+                f"tool_action={beat.is_tool_interaction} intensity={beat.action_intensity}/10 "
+                f"audio={beat.audio_reaction_intensity}/10 "
                 f"tags=[{tags_str}] {beat.summary}{speech_part}"
             )
 
@@ -109,7 +113,12 @@ def _build_refine_prompt(
             f"from the start of the full source video (0.0 to {video_index.probe.duration_sec:.2f}s), "
             "with `action_start_sec <= peak_sec <= action_end_sec`.",
             "- Set `reject_clip=true` (and explain `rejection_reason`) if high-FPS inspection reveals "
-            "pause menus, loading screens, glitches, severe frame drops, or a weak/non-existent payoff.",
+            "idle pause menus, loading screens, glitches, severe frame drops, or no payoff. "
+            "A relevant tool selection in a menu is a valid action. Preserve legible controls "
+            "through placement and the visible result when the brief calls for them.",
+            "- Verify the proposed description against the video. Distinguish previews from "
+            "confirmed placements. If a control is unclear, describe only what visibly changes. "
+            "Do not infer a key press, toggle or feature from the initial rationale.",
             "- Provide a punchy `headline`, rich `visual_description`, `scenario_fit_rationale`, "
             "`editorial_hook_tags`, `pacing_curve`, timestamped `transcript` (timed relative to clip start), "
             "`notable_sound_cues`, continuity metadata (`game_title`, `map_or_zone`, "
@@ -304,6 +313,10 @@ def select_and_score_clips(
 ) -> list[SelectedClipPlan]:
     """Orchestrate Pass 2A shortlist -> Pass 2B high-FPS trim -> calibrated scoring -> rank & dedup."""
 
+    require_verified_indexes(video_indexes)
+    source_ids = {idx.asset.file_id for idx in video_indexes}
+    if source_ids != media_by_file_id.keys() or source_ids != leases_by_file_id.keys():
+        raise ValueError("A verified index and media handle are required for every source.")
     progress_lock = Lock()
 
     def _notify(msg: str) -> None:
@@ -346,7 +359,12 @@ def select_and_score_clips(
         if refined is None:
             return None
 
-        _notify(f"Scoring refined clip '{refined.headline}' with {settings.decision_model}...")
+        judge = (
+            settings.escalation_model
+            if settings.gemini_backend == "antigravity"
+            else settings.decision_model
+        )
+        _notify(f"Scoring refined clip '{refined.headline}' with {judge}...")
         clip_summary = (
             f"Headline: {refined.headline}\n"
             f"Visual Description: {refined.visual_description}\n"

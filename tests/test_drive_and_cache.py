@@ -904,3 +904,30 @@ class TestCacheManager:
         outside = tmp_path / "outside.json"
         with pytest.raises(ValueError, match="escapes cache directory"):
             cache._assert_within_cache(outside)
+
+
+def test_synced_drive_mapping_requires_matching_item_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "Folder with spaces"
+    (root / "nested").mkdir(parents=True)
+    (root / "nested" / "take.mp4").write_bytes(b"recording")
+    client = GDriveClient(synced_folder=root)
+
+    def xattr(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        assert cmd == ["/usr/bin/xattr", "-p", "com.google.drivefs.item-id#S", str(root.resolve())]
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"linked_folder_123\n")
+
+    def remote(file_id: str) -> None:
+        raise DriveAccessError(f"Remote lookup of {file_id}")
+
+    monkeypatch.setattr(subprocess, "run", xattr)
+    monkeypatch.setattr(client, "get_info", remote)
+    url = "https://drive.google.com/drive/folders/linked_folder_123"
+    root_id, assets = client.discover_videos(url)
+    assert root_id == "linked_folder_123"
+    assert assets == discover_local_videos(root)
+    assert len(assets) == 1
+    assert client.discover_videos(url, recursive=False)[1] == []
+    with pytest.raises(DriveAccessError, match="Remote lookup of different_folder"):
+        client.discover_videos("different_folder")

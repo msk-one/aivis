@@ -545,7 +545,7 @@ def test_watch_and_verify_self_healing_escalation_attempt0_to_neon() -> None:
     assert cert.mean_canary_match_prob == pytest.approx(0.93)
     assert index.detected_game_title == "Apex Legends"
     assert all("GROUNDED" in b.proof_anchor.hud_or_onscreen_text for b in index.beats)
-    assert len(progress_messages) == 3
+    assert sum(m.startswith("Watching ") for m in progress_messages) == 3
 
 
 def test_watch_and_verify_escalates_to_carbon_on_attempt_2_and_short_video_fps() -> None:
@@ -708,8 +708,8 @@ def test_watch_window_shifts_slice_relative_when_window_start_equals_span() -> N
     assert resp.beats[0].proof_anchor.offset_sec >= 120.0
 
 
-def test_repair_incomplete_video_index_fills_only_uncovered_gap_and_upgrades_clean_partial() -> None:
-    """Surgical gap repair should watch only missing intervals and upgrade 100%-covered >=0.72 partial indexes."""
+def test_repair_rechecks_unproven_coverage_and_fills_only_missing_gap() -> None:
+    """Never infer successful verification from an average canary score."""
     from aivis.models.index import BaseVideoIndex, WatchIntegrityCertificate
     from aivis.pipeline.verifier import find_uncovered_gaps, repair_incomplete_video_index
 
@@ -717,7 +717,7 @@ def test_repair_incomplete_video_index_fills_only_uncovered_gap_and_upgrades_cle
     media_entry = _make_media_entry(duration_sec=360.0)
     lease = _make_lease()
 
-    # Case 1: 100% covered with mean_canary=0.748 -> upgrades with 0 API calls
+    # A mean score with no passing audits must trigger a new watch.
     full_beats = _make_contiguous_beats(0.0, 360.0, step=15.0)
     partial_clean = BaseVideoIndex(
         asset=media_entry.asset,
@@ -804,15 +804,16 @@ def test_repair_incomplete_video_index_fills_only_uncovered_gap_and_upgrades_cle
         frame_extractor=lambda _p, _t, _d: b"JPEG",
     )
     assert upgraded.certificate.verified_complete is True
-    assert calls == []
+    assert sorted(calls) == [(0, 240), (225, 360)]
+    calls.clear()
 
     # Case 2: single uncovered gap [120s..240s] -> watches ONLY that padded gap!
     gappy_beats = [b for b in full_beats if b.end_sec <= 120.0 or b.start_sec >= 240.0]
     assert find_uncovered_gaps(gappy_beats, 360.0, 5.0) == [(120.0, 240.0)]
-    gappy_index = partial_clean.model_copy(
+    gappy_index = upgraded.model_copy(
         update={
             "beats": gappy_beats,
-            "certificate": partial_clean.certificate.model_copy(
+            "certificate": upgraded.certificate.model_copy(
                 update={"covered_ratio": 0.66, "max_internal_gap_sec": 120.0, "mean_canary_match_prob": 0.82}
             ),
         }
@@ -1174,3 +1175,51 @@ def test_gemini_gateway_does_not_retry_400_client_error() -> None:
         )
     assert mock_v1.interactions.create.call_count == 1
 
+
+def test_subscription_resumes_only_verified_windows_after_interruption(tmp_path: Path) -> None:
+    from aivis.pipeline.verifier import verified_index
+
+    calls = []
+    settings = AivisSettings(
+        cache_dir=tmp_path,
+        gemini_backend="antigravity",
+        window_sec=30,
+        window_overlap_sec=0,
+        max_concurrency=1,
+        max_escalation_attempts=0,
+    )
+    gateway = MagicMock(spec=GeminiGatewayProtocol)
+
+    def watch(**kwargs: Any) -> WindowWatchResponse:
+        start = kwargs["start_sec"]
+        calls.append(start)
+        if len(calls) == 2:
+            raise TimeoutError("interrupted window")
+        return WindowWatchResponse(
+            detected_game_title="Test",
+            window_summary="Test segment",
+            beats=_make_contiguous_beats(start, kwargs["end_sec"]),
+        )
+
+    gateway.analyze_video_window.side_effect = watch
+    gateway.verify_canary_frame.return_value = (0.95, 0.9)
+
+    def run(force: bool = False):
+        return watch_and_verify_video(
+            _make_media_entry(60.0),
+            _make_lease(),
+            gateway,
+            settings.model_copy(update={"force_rewatch": force}),
+            frame_extractor=lambda *_: b"frame",
+        )
+
+    with pytest.raises(TimeoutError):
+        run()
+    assert len(list((tmp_path / "windows").glob("*.json"))) == 1
+    assert verified_index(run())
+    assert calls == [0, 30, 30]
+    gateway.verify_canary_frame.return_value = (0.1, 0.9)
+    assert not verified_index(run(force=True))
+    assert not list((tmp_path / "windows").glob("*.json"))
+    assert not verified_index(run())
+    assert calls == [0, 30, 30, 0, 30, 0, 30]

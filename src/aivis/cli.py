@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 from pathlib import Path
 from typing import Annotated
@@ -17,10 +18,12 @@ from aivis.gemini import GeminiGateway
 from aivis.media import detect_nvenc, ffmpeg_version, ffprobe_version
 from aivis.pipeline.orchestrator import (
     MissingApiKeyError,
+    review_sources,
     run_full_pipeline,
     run_index_pipeline,
     run_prefetch_pipeline,
 )
+from aivis.pipeline.verifier import require_verified_indexes, verified_index
 from aivis.security import redact_secrets
 
 app = typer.Typer(
@@ -56,11 +59,11 @@ def doctor(
         bool,
         typer.Option(
             "--ping-gemini",
-            help="Perform a live connectivity check against the Gemini API.",
+            help="Send a test request to the selected Gemini backend.",
         ),
     ] = False,
 ) -> None:
-    """Check Python, FFmpeg/FFprobe, NVENC, gdrive CLI auth, and Gemini API readiness."""
+    """Check Python, FFmpeg/FFprobe, NVENC, gdrive CLI auth, and Gemini access."""
     console = Console()
     settings = _load_settings()
 
@@ -127,35 +130,42 @@ def doctor(
             "Install/configure gdrive CLI to enable Google Drive access",
         )
 
-    # GEMINI_API_KEY presence
-    has_key = bool(settings.gemini_api_key and settings.gemini_api_key.strip())
-    table.add_row(
-        "GEMINI_API_KEY",
-        "[green]SET[/green]" if has_key else "[red]MISSING[/red]",
-        "API key detected in environment / .env"
-        if has_key
-        else "Set GEMINI_API_KEY (or GOOGLE_API_KEY) before running index/run",
-    )
+    subscription = settings.gemini_backend == "antigravity"
+    if subscription:
+        ready = bool(shutil.which(settings.agy_bin))
+        table.add_row(
+            "Antigravity CLI",
+            "FOUND" if ready else "MISSING",
+            "Uses agy subscription. No API key fallback.",
+        )
+    else:
+        ready = bool(settings.gemini_api_key and settings.gemini_api_key.strip())
+        table.add_row(
+            "GEMINI_API_KEY",
+            "[green]SET[/green]" if ready else "[red]MISSING[/red]",
+            "API key detected" if ready else "Set GEMINI_API_KEY or GOOGLE_API_KEY",
+        )
 
-    # Optional live Gemini ping
     ping_failed = False
     if ping_gemini:
-        if not has_key:
-            ping_failed = True
-            table.add_row(
-                "Gemini Live Ping",
-                "[red]FAIL[/red]",
-                "Cannot ping Gemini API without GEMINI_API_KEY",
-            )
-        else:
-            gateway = GeminiGateway(settings)
-            ping_ok, ping_msg = gateway.ping()
-            ping_failed = not ping_ok
-            table.add_row(
-                "Gemini Live Ping",
-                "[green]OK[/green]" if ping_ok else "[red]FAIL[/red]",
-                ping_msg,
-            )
+        ping_ok = False
+        ping_msg = (
+            "Install agy and sign in"
+            if subscription
+            else "Cannot ping Gemini API without GEMINI_API_KEY"
+        )
+        if ready:
+            from aivis.gemini.antigravity import AntigravityGateway
+
+            try:
+                gateway = AntigravityGateway(settings) if subscription else GeminiGateway(settings)
+                ping_ok, ping_msg = gateway.ping()
+            except (OSError, ValueError) as exc:
+                ping_msg = str(exc)
+        ping_failed = not ping_ok
+        table.add_row(
+            "Gemini Live Ping", "[green]OK[/green]" if ping_ok else "[red]FAIL[/red]", ping_msg
+        )
 
     console.print(table)
     if ping_failed:
@@ -344,10 +354,37 @@ def index(
             f"{cert.duration_sec:.1f}s",
             str(len(idx.beats)),
             f"{cert.canaries_passed}/{cert.total_canaries_checked}",
-            "[green]YES[/green]" if cert.verified_complete else "[red]NO[/red]",
+            "[green]YES[/green]" if verified_index(idx) else "[red]NO[/red]",
         )
 
     console.print(summary)
+    try:
+        require_verified_indexes(video_indexes)
+    except ValueError as exc:
+        _render_error_panel(console, "Incomplete watch", str(exc))
+        raise typer.Exit(code=1) from exc
+
+
+@app.command()
+def review(
+    scenario: Annotated[str, typer.Option("--scenario", "-s")],
+    out: Annotated[Path, typer.Option("--out", "-o")],
+    local_dir: Annotated[Path | None, typer.Option("--local-dir", "-l")] = None,
+    drive_folder: Annotated[str | None, typer.Option("--drive-folder", "-d")] = None,
+    max_clips: Annotated[int, typer.Option("--max-clips", min=1)] = 12,
+    min_score: Annotated[float, typer.Option("--min-score", min=0, max=100)] = 55.0,
+    deep_scan: Annotated[bool, typer.Option("--deep-scan")] = False,
+) -> None:
+    """Verify every recording and rank moments for review without cutting or uploading masters."""
+    settings = _load_settings(max_clips=max_clips, min_composite_score=min_score)
+    try:
+        result = review_sources(settings, scenario, out, drive_folder, local_dir, deep_scan)
+    except (ValueError, FileNotFoundError, MissingApiKeyError, DriveAccessError) as exc:
+        _render_error_panel(
+            Console(), "Review failed", str(exc), extra_secrets=(settings.gemini_api_key,)
+        )
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"Ranked moments saved to {result}")
 
 
 @app.command()
